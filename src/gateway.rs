@@ -281,11 +281,15 @@ impl Gateway {
             return true;
         }
 
-        // Check if all IP addresses are the same.
+        // Check if all IP addresses, preshared keys, and keepalive intervals are the same.
+        // Comparing preshared_key is security-critical: an expired/rotated MFA session PSK must
+        // always trigger WireGuard reconfiguration upon reconnect.
         !new_peers.iter().all(|peer| {
-            self.peers
-                .get(&peer.pubkey)
-                .is_some_and(|p| peer.allowed_ips == p.allowed_ips)
+            self.peers.get(&peer.pubkey).is_some_and(|p| {
+                peer.allowed_ips == p.allowed_ips
+                    && peer.preshared_key == p.preshared_key
+                    && peer.keepalive_interval == p.keepalive_interval
+            })
         })
     }
 

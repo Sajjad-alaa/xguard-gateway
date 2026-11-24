@@ -129,7 +129,7 @@ async fn test_configuration_comparison() {
 
     assert!(gateway.is_interface_config_changed(&new_config, &new_peers));
 
-    // peer preshared key changed
+    // peer preshared key changed (same pubkeys and allowed_ips)
     let new_config = old_config.clone();
     let new_peers = vec![
         Peer {
@@ -140,7 +140,7 @@ async fn test_configuration_comparison() {
         },
         Peer {
             pubkey: "m7ZxDjk4sjpzgowerQqycBvOz2n/nkswCdv24MEYVGA=".to_string(),
-            allowed_ips: vec!["10.6.1.4/24".to_string()],
+            allowed_ips: vec!["10.6.1.3/24".to_string()],
             preshared_key: None,
             keepalive_interval: None,
         },
@@ -148,18 +148,18 @@ async fn test_configuration_comparison() {
 
     assert!(gateway.is_interface_config_changed(&new_config, &new_peers));
 
-    // peer keepalive interval changed
+    // peer keepalive interval changed (same pubkeys, allowed_ips, and preshared_keys)
     let new_config = old_config.clone();
     let new_peers = vec![
         Peer {
             pubkey: "+Oj0nZZ3iVH9WvKU9gM2eajJqY0hnzN5PkI4bvblgWo=".to_string(),
             allowed_ips: vec!["10.6.1.2/24".to_string()],
-            preshared_key: Some("VGhpc2lzdGhlcGFzc3dvcmQzMWNoYXJhY3RlcnNsbwo=".into()),
+            preshared_key: None,
             keepalive_interval: Some(15),
         },
         Peer {
             pubkey: "m7ZxDjk4sjpzgowerQqycBvOz2n/nkswCdv24MEYVGA=".to_string(),
-            allowed_ips: vec!["10.6.1.4/24".to_string()],
+            allowed_ips: vec!["10.6.1.3/24".to_string()],
             preshared_key: None,
             keepalive_interval: None,
         },
