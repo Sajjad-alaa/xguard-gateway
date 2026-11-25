@@ -50,5 +50,19 @@ syslog_socket = "/var/run/log"
 # Optional: Priority of the XGuard firewall's input and forward chains
 #fw_priority = 0
 
+# Optional: Turn off all firewall management (filtering, masquerade, SNAT), for hosts whose
+# nftables can't be used. The gateway reports this to Core. Env: XGUARD_DISABLE_FW_MGMT
+#disable_firewall_management = false
+
+# Optional: While a firewall policy that drops unmatched traffic can't be applied, keep the
+# location's peers off the interface instead of running it unfiltered. Default: true.
+# Env: XGUARD_FIREWALL_FAIL_CLOSED
+#firewall_fail_closed = true
+
+# Recommended: Secret Core must present to adopt this gateway (enter the same value in Core's
+# gateway wizard, or XGUARD_ADOPT_GATEWAY_TOKEN for auto-adoption). Without it any host that
+# reaches the setup port first can adopt the gateway. Env: XGUARD_GATEWAY_ADOPTION_TOKEN
+#adoption_token = "a-long-random-secret"
+
 # Optional: Clean the network interface and VPN configuration on quit.
 #clean_on_quit = true

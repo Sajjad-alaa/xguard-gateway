@@ -55,8 +55,46 @@ fn default_syslog_socket() -> PathBuf {
     PathBuf::from("/var/run/log")
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_cert_dir() -> PathBuf {
     PathBuf::from("/etc/xguard/certs")
+}
+
+/// The gateway's adoption token. Never printed: `Debug` shows it as redacted.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AdoptionToken(String);
+
+impl AdoptionToken {
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AdoptionToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl std::str::FromStr for AdoptionToken {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("the adoption token must not be empty".into());
+        }
+        // It travels as a gRPC metadata value.
+        if !value.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("the adoption token must be printable ASCII without spaces".into());
+        }
+        Ok(Self(value.to_owned()))
+    }
 }
 
 #[derive(Debug, Parser, Clone, Deserialize)]
@@ -174,10 +212,23 @@ pub struct Config {
     pub fw_priority: Option<i32>,
 
     /// Whether all firewall management should be disabled
-    /// Meant to be used as a workaround for incompatible hardware
+    /// Meant to be used as a workaround for incompatible hardware. The gateway then installs
+    /// nothing (no filtering, masquerade or SNAT) and reports this to Core.
     #[arg(long, env = "XGUARD_DISABLE_FW_MGMT")]
     #[serde(default)]
     pub disable_firewall_management: bool,
+
+    /// Keep peers off the interface while a firewall policy that drops unmatched traffic
+    /// can't be applied, instead of letting the location run unfiltered. On by default; set to
+    /// false to keep the VPN up without its firewall.
+    #[arg(
+        long,
+        env = "XGUARD_FIREWALL_FAIL_CLOSED",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    #[serde(default = "default_true")]
+    pub firewall_fail_closed: bool,
 
     #[arg(long, env = "XGUARD_HTTP_BIND_ADDRESS")]
     pub http_bind_address: Option<IpAddr>,
@@ -200,6 +251,13 @@ pub struct Config {
     )]
     #[serde(default = "default_adoption_timeout")]
     pub adoption_timeout: u64,
+
+    /// Secret Core must present (header `x-xguard-adoption-token`) to adopt this gateway. Set
+    /// the same value in Core's gateway wizard or `XGUARD_ADOPT_GATEWAY_TOKEN`. Without it, any
+    /// host that reaches the setup port first can adopt the gateway.
+    #[arg(long, env = "XGUARD_GATEWAY_ADOPTION_TOKEN", hide_env_values = true)]
+    #[serde(default)]
+    pub adoption_token: Option<AdoptionToken>,
 
     /// On quit, clean the network interface and VPN configurations.
     #[arg(long, env = "XGUARD_CLEAN_ON_QUIT")]
@@ -259,9 +317,11 @@ impl Default for Config {
             masquerade: false,
             fw_priority: None,
             disable_firewall_management: false,
+            firewall_fail_closed: true,
             http_bind_address: None,
             cert_dir: PathBuf::from("/etc/xguard/certs"),
             adoption_timeout: 5,
+            adoption_token: None,
             clean_on_quit: false,
         }
     }
@@ -278,6 +338,12 @@ pub fn get_config() -> Result<Config, GatewayError> {
         let file_config: Config = toml::from_str(&config_toml)
             .map_err(|err| GatewayError::InvalidConfigFile(err.message().to_string()))?;
         validate_ifname(&file_config.ifname)?;
+        if let Some(token) = &file_config.adoption_token {
+            token
+                .expose()
+                .parse::<AdoptionToken>()
+                .map_err(GatewayError::InvalidConfigFile)?;
+        }
         return Ok(file_config);
     }
 
@@ -357,4 +423,57 @@ fn grpc_keepalive_settings_accept_cli_and_toml_values() {
     assert_eq!(file.grpc_keepalive_timeout.get(), 24);
     assert!(toml::from_str::<Config>("grpc_keepalive_interval = 0").is_err());
     assert!(toml::from_str::<Config>("grpc_keepalive_timeout = 0").is_err());
+}
+
+#[test]
+fn firewall_and_adoption_settings_parse() {
+    let defaults = Config::try_parse_from(["xguard-gateway"]).unwrap();
+    assert!(defaults.firewall_fail_closed);
+    assert!(!defaults.disable_firewall_management);
+    assert!(defaults.adoption_token.is_none());
+    assert!(Config::default().firewall_fail_closed);
+
+    let cli = Config::try_parse_from([
+        "xguard-gateway",
+        "--firewall-fail-closed",
+        "false",
+        "--disable-firewall-management",
+        "--adoption-token",
+        "s3cret",
+    ])
+    .unwrap();
+    assert!(!cli.firewall_fail_closed);
+    assert!(cli.disable_firewall_management);
+    assert_eq!(cli.adoption_token.unwrap().expose(), "s3cret");
+    assert!(Config::try_parse_from(["xguard-gateway", "--adoption-token", " "]).is_err());
+
+    let file: Config =
+        toml::from_str("disable_firewall_management = true\nadoption_token = \"t0k\"").unwrap();
+    assert!(file.disable_firewall_management);
+    assert!(file.firewall_fail_closed);
+    assert_eq!(file.adoption_token.unwrap().expose(), "t0k");
+    let file: Config = toml::from_str("firewall_fail_closed = false").unwrap();
+    assert!(!file.firewall_fail_closed);
+
+    let command = <Config as clap::CommandFactory>::command();
+    let env_of = |id: &str| {
+        command
+            .get_arguments()
+            .find(|arg| arg.get_id().as_str() == id)
+            .and_then(|arg| arg.get_env())
+            .and_then(|env| env.to_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        env_of("disable_firewall_management").as_deref(),
+        Some("XGUARD_DISABLE_FW_MGMT")
+    );
+    assert_eq!(
+        env_of("adoption_token").as_deref(),
+        Some("XGUARD_GATEWAY_ADOPTION_TOKEN")
+    );
+    assert_eq!(
+        env_of("firewall_fail_closed").as_deref(),
+        Some("XGUARD_FIREWALL_FAIL_CLOSED")
+    );
 }

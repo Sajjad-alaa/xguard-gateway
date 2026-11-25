@@ -306,7 +306,7 @@ fn rules_split_by_family_and_skip_impossible_ones() {
 
 /// Applies `transaction` in a new network namespace and returns `nft list ruleset` from it.
 /// Returns `None` when namespaces or nft are unavailable (not root, no nftables).
-fn load_in_netns(transaction: &Value) -> Option<String> {
+pub(crate) fn load_in_netns(transaction: &Value) -> Option<String> {
     let mut child = Command::new("unshare")
         .args(["--net", "sh", "-c", "nft -j -f - && nft list ruleset"])
         .stdin(Stdio::piped())
@@ -425,4 +425,248 @@ fn kernel_accepts_masquerade_only_and_removal() {
     if let Some(listing) = load_in_netns(&ruleset(None, false)) {
         assert!(!listing.contains("xguard"), "{listing}");
     }
+}
+
+// --- conntrack: which sources must be re-evaluated after a change ---
+
+mod conntrack_changes {
+    use std::net::IpAddr;
+
+    use super::*;
+    use crate::firewall::conntrack::{Source, changed_sources};
+
+    fn src(ip: [u8; 4], prefix: u8) -> Source {
+        Source::new(IpAddr::from(ip), prefix).unwrap()
+    }
+
+    fn sources() -> Vec<Source> {
+        vec![
+            src([10, 6, 0, 2], 32),
+            src([10, 6, 0, 3], 32),
+            src([10, 7, 0, 0], 24),
+            Source::new("fd00::2".parse().unwrap(), 128).unwrap(),
+        ]
+    }
+
+    /// Allow sources in set 1 to reach set 2; default drop.
+    fn parsed(revision: &str, sources: Vec<IpRange>, destinations: Vec<IpRange>) -> Policy {
+        let mut p = policy(
+            vec![allow(1, Some(1), Some(2))],
+            vec![set(1, sources), set(2, destinations)],
+        );
+        p.revision = revision.into();
+        Policy::try_from(p).unwrap()
+    }
+
+    fn dst() -> Vec<IpRange> {
+        vec![v4([192, 168, 0, 0], [192, 168, 0, 255])]
+    }
+
+    #[test]
+    fn turning_filtering_on_flushes_every_source() {
+        let after = parsed("r1", vec![one4([10, 6, 0, 2])], dst());
+        assert_eq!(
+            changed_sources(None, Some(&after), &sources()),
+            sources_sorted()
+        );
+    }
+
+    fn sources_sorted() -> Vec<Source> {
+        let mut s = sources();
+        s.sort_unstable();
+        s
+    }
+
+    #[test]
+    fn same_rules_under_a_new_revision_flush_nothing() {
+        let before = parsed("r1", vec![one4([10, 6, 0, 2])], dst());
+        let after = parsed("r2", vec![one4([10, 6, 0, 2])], dst());
+        assert!(changed_sources(Some(&before), Some(&after), &sources()).is_empty());
+    }
+
+    #[test]
+    fn removing_an_address_from_a_rule_flushes_only_that_address() {
+        let before = parsed("r1", vec![one4([10, 6, 0, 2]), one4([10, 6, 0, 3])], dst());
+        let after = parsed("r2", vec![one4([10, 6, 0, 3])], dst());
+        assert_eq!(
+            changed_sources(Some(&before), Some(&after), &sources()),
+            [src([10, 6, 0, 2], 32)]
+        );
+    }
+
+    #[test]
+    fn a_network_source_is_flushed_when_part_of_it_changes() {
+        let before = parsed("r1", vec![v4([10, 7, 0, 0], [10, 7, 0, 127])], dst());
+        let after = parsed("r2", vec![v4([10, 7, 0, 0], [10, 7, 0, 63])], dst());
+        assert_eq!(
+            changed_sources(Some(&before), Some(&after), &sources()),
+            [src([10, 7, 0, 0], 24)]
+        );
+        // Changes outside the network don't touch it.
+        let after = parsed(
+            "r3",
+            vec![v4([10, 7, 0, 0], [10, 7, 0, 127]), one4([10, 9, 0, 1])],
+            dst(),
+        );
+        assert!(changed_sources(Some(&before), Some(&after), &sources()).is_empty());
+    }
+
+    #[test]
+    fn a_changed_destination_flushes_the_sources_the_rule_covers() {
+        let before = parsed("r1", vec![one4([10, 6, 0, 2])], dst());
+        let after = parsed(
+            "r2",
+            vec![one4([10, 6, 0, 2])],
+            vec![v4([192, 168, 0, 0], [192, 168, 0, 127])],
+        );
+        assert_eq!(
+            changed_sources(Some(&before), Some(&after), &sources()),
+            [src([10, 6, 0, 2], 32)]
+        );
+    }
+
+    #[test]
+    fn a_changed_default_action_flushes_everyone() {
+        let before = parsed("r1", vec![one4([10, 6, 0, 2])], dst());
+        let mut after = before.clone();
+        after.default_action = Some(super::super::policy::Action::Reject);
+        assert_eq!(
+            changed_sources(Some(&before), Some(&after), &sources()),
+            sources_sorted()
+        );
+    }
+
+    #[test]
+    fn turning_filtering_off_flushes_nothing() {
+        let before = parsed("r1", vec![one4([10, 6, 0, 2])], dst());
+        assert!(changed_sources(Some(&before), None, &sources()).is_empty());
+        let mut snat_only = before.clone();
+        snat_only.default_action = None;
+        snat_only.rules.clear();
+        assert!(changed_sources(Some(&before), Some(&snat_only), &sources()).is_empty());
+    }
+
+    #[test]
+    fn a_changed_snat_binding_flushes_its_sources() {
+        let with_snat = |to: [u8; 4]| {
+            Policy::try_from(FirewallPolicy {
+                default_action: FirewallAction::Unspecified.into(),
+                snat_bindings: vec![SnatBinding {
+                    source_set: 1,
+                    to_address: to.to_vec(),
+                }],
+                ..policy(vec![], vec![set(1, vec![one4([10, 6, 0, 3])])])
+            })
+            .unwrap()
+        };
+        let before = with_snat([203, 0, 113, 1]);
+        let after = with_snat([203, 0, 113, 2]);
+        assert_eq!(
+            changed_sources(Some(&before), Some(&after), &sources()),
+            [src([10, 6, 0, 3], 32)]
+        );
+    }
+
+    #[test]
+    fn sources_are_normalised_networks() {
+        let s = Source::new(IpAddr::from([10, 7, 0, 99]), 24).unwrap();
+        assert_eq!(s, src([10, 7, 0, 0], 24));
+        assert!(s.contains(IpAddr::from([10, 7, 0, 255])));
+        assert!(!s.contains(IpAddr::from([10, 7, 1, 0])));
+        assert!(Source::new(IpAddr::from([10, 0, 0, 1]), 33).is_none());
+        let all = Source::new(IpAddr::from([1, 2, 3, 4]), 0).unwrap();
+        assert!(all.contains(IpAddr::from([255, 255, 255, 255])));
+        assert!(!all.contains("::1".parse().unwrap()));
+    }
+}
+
+// --- conntrack: the netlink flush, against the kernel in a throwaway network namespace ---
+
+#[cfg(target_os = "linux")]
+#[test]
+fn netlink_flush_removes_only_matching_entries() {
+    use std::net::{IpAddr, UdpSocket};
+
+    use crate::firewall::conntrack::{Source, netlink};
+
+    let handle = std::thread::spawn(|| {
+        // Namespaces are per thread: everything below, and the programs it runs, live in a
+        // private network namespace that disappears with the thread.
+        // SAFETY: unshare(2) only changes this thread's namespace membership.
+        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+            eprintln!(
+                "skipping conntrack check: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let run = |program: &str, args: &[&str], stdin: Option<&str>| {
+            let mut child = match Command::new(program)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    eprintln!("skipping conntrack check: {program}: {err}");
+                    return false;
+                }
+            };
+            if let Some(input) = stdin {
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(input.as_bytes())
+                    .unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            if !output.status.success() {
+                eprintln!(
+                    "skipping conntrack check: {program} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            output.status.success()
+        };
+        // Loopback up, and a rule that makes the kernel track connections here.
+        if !run("ip", &["link", "set", "lo", "up"], None)
+            || !run(
+                "nft",
+                &["-f", "-"],
+                Some(
+                    "table inet t {\n chain o {\n type filter hook output priority 0;\n ct state new counter accept\n }\n}\n",
+                ),
+            )
+        {
+            return;
+        }
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = receiver.local_addr().unwrap();
+        for source in ["127.0.0.2", "127.0.0.3", "127.0.0.3"] {
+            let socket = UdpSocket::bind((source, 0)).unwrap();
+            socket.send_to(b"hello", target).unwrap();
+        }
+        let before = netlink::sources_in_table().unwrap();
+        let v4 = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        assert!(before.contains(&v4("127.0.0.2")), "{before:?}");
+        assert_eq!(
+            before.iter().filter(|ip| **ip == v4("127.0.0.3")).count(),
+            2,
+            "{before:?}"
+        );
+
+        let removed = netlink::flush(&[Source::new(v4("127.0.0.3"), 32).unwrap()]).unwrap();
+        assert_eq!(removed, 2);
+        let after = netlink::sources_in_table().unwrap();
+        assert!(after.contains(&v4("127.0.0.2")), "{after:?}");
+        assert!(!after.contains(&v4("127.0.0.3")), "{after:?}");
+
+        // A network prefix catches everything inside it.
+        let removed = netlink::flush(&[Source::new(v4("127.0.0.0"), 8).unwrap()]).unwrap();
+        assert!(removed >= 1);
+        assert!(netlink::sources_in_table().unwrap().is_empty());
+    });
+    handle.join().unwrap();
 }

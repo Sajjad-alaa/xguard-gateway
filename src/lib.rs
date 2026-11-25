@@ -41,7 +41,7 @@ use config::Config;
 use error::GatewayError;
 use prost_types::Timestamp;
 use syslog::{BasicLogger, Facility, Formatter3164};
-use xguard_wireguard_rs::{InterfaceConfiguration, net::IpAddrMask, peer::Peer};
+use xguard_wireguard_rs::{InterfaceConfiguration, key::Key, net::IpAddrMask, peer::Peer};
 
 pub mod logging;
 pub mod setup;
@@ -138,7 +138,17 @@ pub(crate) async fn execute_command_cancellable(command: &str) -> Result<(), Gat
 
 impl From<proto::gateway::Configuration> for InterfaceConfiguration {
     fn from(config: proto::gateway::Configuration) -> Self {
-        let peers = config.peers.into_iter().map(Peer::from).collect();
+        // A peer whose keys don't parse is left out, never configured with a substitute key.
+        let peers = config
+            .peers
+            .into_iter()
+            .filter_map(|peer| {
+                let pubkey = peer.pubkey.clone();
+                Peer::try_from(peer)
+                    .inspect_err(|err| error!("Ignoring peer {pubkey}: {err}"))
+                    .ok()
+            })
+            .collect();
         // Try to convert an array of `String`s to `IpAddrMask`, leaving out the failed ones.
         let addresses = config
             .addresses
@@ -157,21 +167,42 @@ impl From<proto::gateway::Configuration> for InterfaceConfiguration {
     }
 }
 
-impl From<proto::gateway::Peer> for Peer {
-    fn from(proto_peer: proto::gateway::Peer) -> Self {
-        let mut peer = Self::new(proto_peer.pubkey.as_str().try_into().unwrap_or_default());
+/// Why a peer from Core can't be configured.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PeerError {
+    #[error("public key is not a valid WireGuard key")]
+    PublicKey,
+    #[error("preshared key is not a valid WireGuard key")]
+    PresharedKey,
+}
+
+/// Parses a 32-byte WireGuard key. The all-zero key is refused: it is what a failed parse used
+/// to turn into, and no real peer has it.
+fn parse_key(value: &str) -> Option<Key> {
+    Key::try_from(value)
+        .ok()
+        .filter(|key| key.as_array() != [0u8; 32])
+}
+
+impl TryFrom<proto::gateway::Peer> for Peer {
+    type Error = PeerError;
+
+    fn try_from(proto_peer: proto::gateway::Peer) -> Result<Self, Self::Error> {
+        let public_key = parse_key(&proto_peer.pubkey).ok_or(PeerError::PublicKey)?;
+        let mut peer = Self::new(public_key);
         peer.persistent_keepalive_interval = proto_peer
             .keepalive_interval
             .and_then(|interval| u16::try_from(interval).ok());
         peer.preshared_key = proto_peer
             .preshared_key
-            .map(|key| key.as_str().try_into().unwrap_or_default());
+            .map(|key| parse_key(&key).ok_or(PeerError::PresharedKey))
+            .transpose()?;
         peer.allowed_ips = proto_peer
             .allowed_ips
             .iter()
             .filter_map(|entry| IpAddrMask::from_str(entry).ok())
             .collect();
-        peer
+        Ok(peer)
     }
 }
 
@@ -206,6 +237,49 @@ impl From<&Peer> for proto::gateway::PeerStats {
             download: peer.rx_bytes,
             upload: peer.tx_bytes,
             keepalive_interval: u32::from(peer.persistent_keepalive_interval.unwrap_or_default()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod peer_conversion_tests {
+    use super::*;
+
+    fn proto_peer(pubkey: &str, psk: Option<&str>) -> proto::gateway::Peer {
+        proto::gateway::Peer {
+            pubkey: pubkey.into(),
+            allowed_ips: vec!["10.0.0.2/32".into()],
+            preshared_key: psk.map(Into::into),
+            keepalive_interval: Some(25),
+        }
+    }
+
+    const KEY: &str = "+Oj0nZZ3iVH9WvKU9gM2eajJqY0hnzN5PkI4bvblgWo=";
+
+    #[test]
+    fn valid_peers_convert() {
+        let peer = Peer::try_from(proto_peer(KEY, Some(KEY))).unwrap();
+        assert_eq!(peer.public_key.to_string(), KEY);
+        assert_eq!(peer.persistent_keepalive_interval, Some(25));
+        assert!(peer.preshared_key.is_some());
+    }
+
+    #[test]
+    fn unparsable_keys_are_refused_not_zeroed() {
+        let zero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        for bad in ["", "not a key", "AAAA", zero] {
+            assert_eq!(
+                Peer::try_from(proto_peer(bad, None)).unwrap_err(),
+                PeerError::PublicKey,
+                "{bad:?}"
+            );
+        }
+        for bad in ["", "short", zero] {
+            assert_eq!(
+                Peer::try_from(proto_peer(KEY, Some(bad))).unwrap_err(),
+                PeerError::PresharedKey,
+                "{bad:?}"
+            );
         }
     }
 }
