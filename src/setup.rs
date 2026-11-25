@@ -7,7 +7,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rustls_pki_types::{CertificateDer, UnixTime};
+use rustls::sign::CertifiedKey;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use tokio::{
     fs::OpenOptions,
     io::AsyncWriteExt,
@@ -22,7 +23,7 @@ use xguard_version::{Version, server::XGuardVersionLayer};
 
 use crate::{
     CORE_CLIENT_CERT_NAME, GRPC_CA_CERT_NAME, GRPC_CERT_NAME, GRPC_KEY_NAME, VERSION,
-    config::Config,
+    config::{AdoptionToken, Config},
     error::GatewayError,
     gateway::TlsConfig,
     proto::{
@@ -32,7 +33,37 @@ use crate::{
 };
 
 const AUTH_HEADER: &str = "authorization";
+/// Metadata key carrying this gateway's `XGUARD_GATEWAY_ADOPTION_TOKEN`. It is separate from
+/// the bearer token, which Core generates fresh for every setup session.
+pub(crate) const ADOPTION_TOKEN_HEADER: &str = "x-xguard-adoption-token";
 type LogsReceiver = Arc<tokio::sync::Mutex<mpsc::Receiver<LogEntry>>>;
+
+/// Compares two secrets without leaking where they differ through timing.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// Checks that the certificate Core signed carries the public key of the key pair this gateway
+/// generated for its CSR, so a bundle for some other key can't be installed.
+fn verify_component_cert_matches_key_pair(
+    component_der: &[u8],
+    key_pair: &xguard_certs::RcGenKeyPair,
+) -> Result<(), String> {
+    let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&private_key)
+        .map_err(|err| format!("Failed to load generated CSR signing key: {err}"))?;
+    CertifiedKey::new(
+        vec![CertificateDer::from(component_der.to_vec())],
+        signing_key,
+    )
+    .keys_match()
+    .map_err(|_| "Component certificate public key does not match CSR key pair".to_owned())
+}
 
 /// Verify that both `component_der` and `core_client_der` are signed by `ca_der`.
 ///
@@ -146,7 +177,8 @@ pub async fn run_setup(
     config: &Config,
     logs_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<LogEntry>>>,
 ) -> Result<TlsConfig, GatewayError> {
-    let setup_server = GatewaySetupServer::new(logs_rx, config.cert_dir.clone());
+    let setup_server = GatewaySetupServer::new(logs_rx, config.cert_dir.clone())
+        .with_adoption_token(config.adoption_token.clone());
     let tls_config = setup_server.await_setup(config).await?;
     Ok(tls_config)
 }
@@ -155,6 +187,7 @@ pub struct GatewaySetupServer {
     key_pair: Arc<Mutex<Option<xguard_certs::RcGenKeyPair>>>,
     logs_rx: LogsReceiver,
     current_session_token: Arc<Mutex<Option<String>>>,
+    expected_adoption_token: Option<AdoptionToken>,
     setup_tx: Arc<tokio::sync::Mutex<Option<oneshot::Sender<TlsConfig>>>>,
     setup_rx: Arc<tokio::sync::Mutex<oneshot::Receiver<TlsConfig>>>,
     adoption_expired: Arc<AtomicBool>,
@@ -167,6 +200,7 @@ impl Clone for GatewaySetupServer {
             key_pair: Arc::clone(&self.key_pair),
             logs_rx: Arc::clone(&self.logs_rx),
             current_session_token: Arc::clone(&self.current_session_token),
+            expected_adoption_token: self.expected_adoption_token.clone(),
             setup_tx: Arc::clone(&self.setup_tx),
             setup_rx: Arc::clone(&self.setup_rx),
             adoption_expired: Arc::clone(&self.adoption_expired),
@@ -183,11 +217,19 @@ impl GatewaySetupServer {
             key_pair: Arc::new(Mutex::new(None)),
             logs_rx,
             current_session_token: Arc::new(Mutex::new(None)),
+            expected_adoption_token: None,
             setup_tx: Arc::new(tokio::sync::Mutex::new(Some(setup_tx))),
             setup_rx: Arc::new(tokio::sync::Mutex::new(setup_rx)),
             adoption_expired: Arc::new(AtomicBool::new(false)),
             cert_dir: Arc::new(cert_dir),
         }
+    }
+
+    /// Requires Core to present `token` before it may adopt this gateway.
+    #[must_use]
+    pub fn with_adoption_token(mut self, token: Option<AdoptionToken>) -> Self {
+        self.expected_adoption_token = token;
+        self
     }
 
     pub async fn await_setup(&self, config: &Config) -> Result<TlsConfig, GatewayError> {
@@ -201,6 +243,14 @@ impl GatewaySetupServer {
             "Starting Gateway setup server on {addr} and awaiting configuration from Core for {} min",
             adoption_timeout.as_secs() / 60
         );
+        if self.expected_adoption_token.is_none() && !addr.ip().is_loopback() {
+            warn!(
+                "Gateway adoption is listening on {addr} without XGUARD_GATEWAY_ADOPTION_TOKEN: \
+                any host that reaches this port before Core can adopt the gateway and receive \
+                its VPN configuration. Set XGUARD_GATEWAY_ADOPTION_TOKEN and enter the same value \
+                in Core."
+            );
+        }
 
         let adoption_expired = Arc::clone(&self.adoption_expired);
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -311,6 +361,18 @@ impl gateway_setup_server::GatewaySetup for GatewaySetupServer {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or_else(|| Status::unauthenticated("Missing or invalid authorization token"))?;
+
+        if let Some(expected) = &self.expected_adoption_token {
+            let presented = request
+                .metadata()
+                .get(ADOPTION_TOKEN_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !constant_time_eq(presented, expected.expose()) {
+                error!("Rejected setup Start request with a missing or invalid adoption token");
+                return Err(Status::unauthenticated("Missing or invalid adoption token"));
+            }
+        }
 
         debug!("Setup session authenticated successfully");
         self.initialize_setup_session(token.to_string());
@@ -450,6 +512,34 @@ impl gateway_setup_server::GatewaySetup for GatewaySetupServer {
 
         let bundle = request.into_inner();
 
+        let key_pair = {
+            let key_pair = self
+                .key_pair
+                .lock()
+                .expect(
+                    "Failed to acquire lock on key pair during gateway setup when trying to \
+                    receive certificate",
+                )
+                .take();
+            if let Some(kp) = key_pair {
+                kp
+            } else {
+                let msg = "Key pair not found during Gateway setup. Key pair generation step might \
+                    have failed.";
+                error!("{msg}");
+                self.clear_setup_session();
+                return Err(Status::internal(msg));
+            }
+        };
+
+        if let Err(reason) =
+            verify_component_cert_matches_key_pair(&bundle.component_cert_der, &key_pair)
+        {
+            error!("Certificate bundle public key check failed: {reason}");
+            self.clear_setup_session();
+            return Err(Status::invalid_argument(reason));
+        }
+
         debug!("Validating certificate bundle received from Core");
         if let Err(reason) = validate_cert_bundle(
             &bundle.ca_cert_der,
@@ -503,26 +593,6 @@ impl gateway_setup_server::GatewaySetup for GatewaySetupServer {
             bundle.core_client_cert_der.len()
         );
 
-        let key_pair = {
-            let key_pair = self
-                .key_pair
-                .lock()
-                .expect(
-                    "Failed to acquire lock on key pair during gateway setup when trying to \
-                    receive certificate",
-                )
-                .take();
-            if let Some(kp) = key_pair {
-                kp
-            } else {
-                let msg = "Key pair not found during Gateway setup. Key pair generation step might \
-                    have failed.";
-                error!("{msg}");
-                self.clear_setup_session();
-                return Err(Status::internal(msg));
-            }
-        };
-
         let configuration = TlsConfig {
             grpc_key_pem: key_pair.serialize_pem(),
             grpc_cert_pem,
@@ -553,5 +623,133 @@ impl gateway_setup_server::GatewaySetup for GatewaySetupServer {
 
         debug!("Confirming successful setup to Core");
         Ok(Response::new(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xguard_certs::{CertificateAuthority, Csr, generate_key_pair};
+
+    use super::*;
+    use crate::proto::gateway::gateway_setup_server::GatewaySetup;
+
+    fn test_server(adoption_token: Option<&str>, cert_dir: PathBuf) -> GatewaySetupServer {
+        let (_tx, rx) = mpsc::channel(4);
+        GatewaySetupServer::new(Arc::new(tokio::sync::Mutex::new(rx)), cert_dir)
+            .with_adoption_token(adoption_token.map(|t| t.parse().unwrap()))
+    }
+
+    fn start_request(adoption_token: Option<&str>) -> Request<()> {
+        let mut req = Request::new(());
+        // Core's bearer token is a fresh per-session token, never the adoption token.
+        req.metadata_mut()
+            .insert(AUTH_HEADER, "Bearer per-session-token".parse().unwrap());
+        if let Some(token) = adoption_token {
+            req.metadata_mut()
+                .insert(ADOPTION_TOKEN_HEADER, token.parse().unwrap());
+        }
+        req
+    }
+
+    #[tokio::test]
+    async fn start_requires_the_configured_adoption_token() {
+        let server = test_server(Some("gateway-secret"), std::env::temp_dir());
+        for wrong in [
+            None,
+            Some("wrong-secret"),
+            Some("gateway-secre"),
+            Some("gateway-secret2"),
+        ] {
+            let Err(err) = server.start(start_request(wrong)).await else {
+                panic!("adoption token {wrong:?} must be rejected");
+            };
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+            assert!(!server.is_setup_in_progress());
+        }
+        assert!(
+            server
+                .start(start_request(Some("gateway-secret")))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn start_without_a_configured_token_accepts_any_core() {
+        let server = test_server(None, std::env::temp_dir());
+        assert!(server.start(start_request(None)).await.is_ok());
+    }
+
+    #[test]
+    fn adoption_tokens_are_validated_and_never_printed() {
+        assert!("".parse::<AdoptionToken>().is_err());
+        assert!("has space".parse::<AdoptionToken>().is_err());
+        assert!("bad\ntoken".parse::<AdoptionToken>().is_err());
+        let token: AdoptionToken = " s3cret ".parse().unwrap();
+        assert_eq!(token.expose(), "s3cret");
+        assert_eq!(format!("{token:?}"), "<redacted>");
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    fn bundle_request(
+        ca: &CertificateAuthority,
+        component_cert_der: Vec<u8>,
+    ) -> Request<CertBundle> {
+        let core_client = ca.issue_core_client_cert("core-client").unwrap();
+        let mut req = Request::new(CertBundle {
+            ca_cert_der: ca.cert_der().to_vec(),
+            component_cert_der,
+            core_client_cert_der: core_client.cert_der,
+        });
+        req.metadata_mut()
+            .insert(AUTH_HEADER, "Bearer session-token".parse().unwrap());
+        req
+    }
+
+    #[tokio::test]
+    async fn send_cert_rejects_a_certificate_for_another_key() {
+        let ca = CertificateAuthority::new("Test CA", "ca@test.local", 365).unwrap();
+        let own_key = generate_key_pair().unwrap();
+        let other_key = generate_key_pair().unwrap();
+        let other_csr = Csr::new(&other_key, &["127.0.0.1".to_owned()], Vec::new()).unwrap();
+        let other_cert = ca.sign_server_cert(&other_csr).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("xguard-gw-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = test_server(None, dir.clone());
+        server.initialize_setup_session("session-token".to_owned());
+        *server.key_pair.lock().unwrap() = Some(own_key);
+
+        let status = server
+            .send_cert(bundle_request(&ca, other_cert.der().to_vec()))
+            .await
+            .expect_err("a certificate with another public key must be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("does not match CSR key pair"));
+        assert!(!dir.join(GRPC_CERT_NAME).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn send_cert_accepts_a_certificate_for_its_own_key() {
+        let ca = CertificateAuthority::new("Test CA", "ca@test.local", 365).unwrap();
+        let own_key = generate_key_pair().unwrap();
+        let csr = Csr::new(&own_key, &["127.0.0.1".to_owned()], Vec::new()).unwrap();
+        let cert = ca.sign_server_cert(&csr).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("xguard-gw-setup-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = test_server(None, dir.clone());
+        server.initialize_setup_session("session-token".to_owned());
+        *server.key_pair.lock().unwrap() = Some(own_key);
+
+        server
+            .send_cert(bundle_request(&ca, cert.der().to_vec()))
+            .await
+            .unwrap();
+        assert!(dir.join(GRPC_CERT_NAME).exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
