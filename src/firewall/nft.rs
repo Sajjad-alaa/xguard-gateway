@@ -360,12 +360,20 @@ pub fn apply(program: &str, transaction: &Value) -> Result<(), ApplyError> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    // Dropping stdin at the end of this scope closes it, so nft sees EOF.
-    child
+    // Dropping stdin at the end of this scope closes it, so nft sees EOF. If nft exits before
+    // reading everything the write fails with a broken pipe; its exit status and stderr then
+    // say why, so that is what gets reported.
+    if let Err(err) = child
         .stdin
         .take()
         .expect("stdin is piped")
-        .write_all(transaction.to_string().as_bytes())?;
+        .write_all(transaction.to_string().as_bytes())
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err.into());
+    }
     let output = child.wait_with_output()?;
     if output.status.success() {
         Ok(())

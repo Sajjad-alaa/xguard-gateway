@@ -1,16 +1,21 @@
 //! XGuard firewall: enforces the policy Core compiles for this location, plus the gateway's own
 //! masquerade setting. See `docs/firewall.md` in the XGuard workspace for the design.
 
+pub mod conntrack;
 pub mod nft;
 pub mod policy;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use self::{
+    conntrack::{Flusher, Source},
     nft::{ApplyError, Ruleset},
     policy::{Policy, PolicyError},
 };
-use crate::proto::gateway::FirewallPolicy;
+use crate::proto::gateway::{FirewallAction, FirewallPolicy, FirewallStatus};
+
+/// Longest interface name the kernel accepts (`IFNAMSIZ` minus the terminating NUL).
+pub const MAX_INTERFACE_NAME: usize = 15;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FirewallError {
@@ -20,6 +25,8 @@ pub enum FirewallError {
     Apply(#[from] ApplyError),
     #[error("the firewall is only supported on Linux (nftables)")]
     Unsupported,
+    #[error("invalid WireGuard interface name {0:?}")]
+    Interface(String),
 }
 
 /// What is currently installed, so identical updates are skipped.
@@ -30,14 +37,51 @@ struct Installed {
     masquerade: bool,
 }
 
+/// Checks a name before it goes into a ruleset: the kernel limit, and nothing that is not part
+/// of a real interface name.
+fn check_interface(name: &str) -> Result<(), FirewallError> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_INTERFACE_NAME
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b'"' && b != b'\\');
+    if valid {
+        Ok(())
+    } else {
+        Err(FirewallError::Interface(name.into()))
+    }
+}
+
 pub struct Firewall {
     nft: String,
     masquerade: bool,
     filter_priority: i32,
+    /// `false` when firewall management is turned off (`XGUARD_DISABLE_FW_MGMT`): nothing is
+    /// installed or removed, and the status says so.
+    managed: bool,
     interface: Option<String>,
     policy: Option<Policy>,
     installed: Option<Installed>,
+    /// The policy in force after the last successful apply, to work out which connections a
+    /// new one must re-evaluate.
+    enforced: Option<Policy>,
+    /// Revision of the policy Core last sent, even if it was refused.
+    requested_revision: Option<String>,
+    /// The policy Core last sent drops or rejects unmatched traffic.
+    requested_default_deny: bool,
+    /// Why the last attempt failed.
+    last_error: Option<String>,
+    /// The last attempt failed in a way that may go away (nft rejected or could not run), as
+    /// opposed to a policy that will never be valid.
+    retry_pending: bool,
     synced: bool,
+    /// Peer source networks, for flushing their conntrack entries after a change.
+    sources: Vec<Source>,
+    conntrack: Box<dyn Flusher>,
+    #[cfg(test)]
+    pub(crate) last_transaction: Option<serde_json::Value>,
 }
 
 impl Firewall {
@@ -48,10 +92,24 @@ impl Firewall {
             nft: if cfg!(test) { "true" } else { "nft" }.into(),
             masquerade,
             filter_priority: filter_priority.unwrap_or(0),
+            managed: true,
             interface: None,
             policy: None,
             installed: None,
+            enforced: None,
+            requested_revision: None,
+            requested_default_deny: false,
+            last_error: None,
+            retry_pending: false,
             synced: false,
+            sources: Vec::new(),
+            conntrack: if cfg!(test) {
+                Box::new(conntrack::Recorder::default())
+            } else {
+                Box::new(conntrack::Netlink)
+            },
+            #[cfg(test)]
+            last_transaction: None,
         }
     }
 
@@ -60,6 +118,31 @@ impl Firewall {
     pub fn with_nft(mut self, program: impl Into<String>) -> Self {
         self.nft = program.into();
         self
+    }
+
+    /// Switches the `nft` program; tests use `true` and `false` to simulate success and failure.
+    #[cfg(test)]
+    pub(crate) fn set_nft(&mut self, program: &str) {
+        self.nft = program.into();
+    }
+
+    /// Turns firewall management off: policies are recorded and reported, never installed.
+    #[must_use]
+    pub fn unmanaged(mut self) -> Self {
+        self.managed = false;
+        self
+    }
+
+    /// Uses `flusher` to drop conntrack entries after a policy change.
+    #[must_use]
+    pub fn with_conntrack(mut self, flusher: impl Flusher + 'static) -> Self {
+        self.conntrack = Box::new(flusher);
+        self
+    }
+
+    /// Sets the peer source networks whose connections are re-evaluated after a change.
+    pub fn set_sources(&mut self, sources: Vec<Source>) {
+        self.sources = sources;
     }
 
     /// Sets the WireGuard interface and the policy together, applying at most once. Used for a
@@ -71,25 +154,97 @@ impl Firewall {
         interface: &str,
         policy: Option<FirewallPolicy>,
     ) -> Result<(), FirewallError> {
-        let policy = policy.map(Policy::try_from).transpose()?;
-        self.interface = Some(interface.to_string());
-        self.policy = policy;
-        self.sync()
+        let result = check_interface(interface).and_then(|()| {
+            self.interface = Some(interface.to_string());
+            self.set_policy_inner(policy)
+        });
+        self.record(result)
     }
 
     /// Replaces the policy; `None` turns packet filtering off (masquerade stays).
     ///
     /// An invalid policy is refused and the current one stays in force.
     pub fn set_policy(&mut self, policy: Option<FirewallPolicy>) -> Result<(), FirewallError> {
+        let result = self.set_policy_inner(policy);
+        self.record(result)
+    }
+
+    /// Applies the current policy again if the last attempt failed. Returns `true` when it was
+    /// retried.
+    pub fn retry(&mut self) -> bool {
+        if !self.retry_pending || self.interface.is_none() || !self.managed {
+            return false;
+        }
+        self.synced = false;
+        let result = self.sync();
+        if let Err(err) = self.record(result) {
+            debug!("Firewall retry failed: {err}");
+        }
+        true
+    }
+
+    fn set_policy_inner(&mut self, policy: Option<FirewallPolicy>) -> Result<(), FirewallError> {
+        self.requested_revision = policy.as_ref().map(|p| p.revision.clone());
+        self.requested_default_deny = policy.as_ref().is_some_and(|p| {
+            matches!(
+                FirewallAction::try_from(p.default_action),
+                Ok(FirewallAction::Drop | FirewallAction::Reject)
+            )
+        });
         self.policy = policy.map(Policy::try_from).transpose()?;
         self.sync()
+    }
+
+    fn record(&mut self, result: Result<(), FirewallError>) -> Result<(), FirewallError> {
+        self.last_error = result.as_ref().err().map(ToString::to_string);
+        self.retry_pending = matches!(result, Err(FirewallError::Apply(_)));
+        result
     }
 
     /// Removes everything XGuard installed, for example when the interface is torn down.
     pub fn clear(&mut self) -> Result<(), FirewallError> {
         self.interface = None;
         self.policy = None;
-        self.sync()
+        self.requested_revision = None;
+        self.requested_default_deny = false;
+        let result = self.sync();
+        self.record(result)
+    }
+
+    /// Core asked for a policy that drops or rejects unmatched traffic, but it is not in force:
+    /// the location would run with less filtering than intended.
+    #[must_use]
+    pub fn deny_policy_not_enforced(&self) -> bool {
+        self.managed
+            && self.requested_default_deny
+            && self.last_error.is_some()
+            && self.installed_revision() != self.requested_revision.as_deref()
+    }
+
+    /// Whether the last attempt to apply the firewall failed.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.last_error.is_some()
+    }
+
+    fn installed_revision(&self) -> Option<&str> {
+        self.installed.as_ref()?.revision.as_deref()
+    }
+
+    /// What is in force, for Core.
+    #[must_use]
+    pub fn status(&self, peers_withheld: bool) -> FirewallStatus {
+        FirewallStatus {
+            applied_revision: if self.managed {
+                self.installed_revision().map(str::to_owned)
+            } else {
+                None
+            },
+            requested_revision: self.requested_revision.clone(),
+            error: self.last_error.clone(),
+            management_disabled: !self.managed,
+            peers_withheld,
+        }
     }
 
     fn wanted(&self) -> Option<Installed> {
@@ -111,7 +266,19 @@ impl Firewall {
         }
     }
 
+    fn apply(&mut self, transaction: &serde_json::Value) -> Result<(), ApplyError> {
+        #[cfg(test)]
+        {
+            self.last_transaction = Some(transaction.clone());
+        }
+        nft::apply(&self.nft, transaction)
+    }
+
     fn sync(&mut self) -> Result<(), FirewallError> {
+        if !self.managed {
+            debug!("Firewall management is disabled; not applying the firewall");
+            return Ok(());
+        }
         let wanted = self.wanted();
         let first = !self.synced;
         self.synced = true;
@@ -121,10 +288,11 @@ impl Firewall {
             // gateways that never use the firewall don't need nft at all.
             if first
                 && cfg!(target_os = "linux")
-                && let Err(err) = nft::apply(&self.nft, &nft::render(&Self::empty_ruleset()))
+                && let Err(err) = self.apply(&nft::render(&Self::empty_ruleset()))
             {
                 debug!("Could not clear a leftover firewall table: {err}");
             }
+            self.enforced = None;
             return Ok(());
         }
         // An empty revision means Core did not hash the policy, so it is always applied.
@@ -143,7 +311,7 @@ impl Firewall {
             Some(w) => nft::render(&self.ruleset(&w.interface)),
             None => nft::render(&Self::empty_ruleset()),
         };
-        nft::apply(&self.nft, &transaction)?;
+        self.apply(&transaction)?;
         match &wanted {
             Some(w) => info!(
                 "Applied firewall for {} (revision {}, {} rules, masquerade {})",
@@ -155,7 +323,35 @@ impl Firewall {
             None => info!("Removed the XGuard firewall table"),
         }
         self.installed = wanted;
+        let enforced = if self.installed.is_some() {
+            self.policy.clone()
+        } else {
+            None
+        };
+        self.flush_changed(enforced.as_ref());
+        self.enforced = enforced;
         Ok(())
+    }
+
+    /// Drops conntrack state of the sources the new policy treats differently. Best effort: the
+    /// ruleset is already in force, so a failure here only delays the cut-off of old flows.
+    fn flush_changed(&mut self, after: Option<&Policy>) {
+        let changed = conntrack::changed_sources(self.enforced.as_ref(), after, &self.sources);
+        if changed.is_empty() {
+            return;
+        }
+        match self.conntrack.flush(&changed) {
+            Ok(removed) => info!(
+                "Removed {removed} tracked connections of {} peer networks the new firewall policy \
+                treats differently",
+                changed.len()
+            ),
+            Err(err) => warn!(
+                "Failed to remove tracked connections of {} peer networks after a firewall \
+                change; established connections keep their old verdict until they close: {err}",
+                changed.len()
+            ),
+        }
     }
 
     fn empty_ruleset() -> Ruleset<'static> {

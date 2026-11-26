@@ -23,11 +23,14 @@ use xguard_wireguard_rs::{WireguardInterfaceApi, net::IpAddrMask};
 use crate::{
     config::Config,
     error::GatewayError,
-    firewall::Firewall,
+    firewall::{Firewall, conntrack::Source},
     gateway_server::GatewayServer,
     proto::{
         common::LogEntry,
-        gateway::{Configuration, CoreRequest, Peer, Update, UpdateType, core_request, update},
+        gateway::{
+            Configuration, CoreRequest, FirewallStatus, Peer, Update, UpdateType, core_request,
+            update,
+        },
     },
     setup::run_setup,
 };
@@ -197,7 +200,12 @@ pub struct Gateway {
     // Transmission channel. Important: allows only one connected client.
     pub(crate) client_tx: Option<mpsc::UnboundedSender<Result<CoreRequest, Status>>>,
     pub(crate) tls_config: Option<TlsConfig>,
-    firewall: Firewall,
+    pub(crate) firewall: Firewall,
+    /// Peers are kept off the interface because a default-deny policy could not be applied
+    /// (`firewall_fail_closed`).
+    pub(crate) peers_withheld: bool,
+    /// The firewall status Core last received, so unchanged retries are not re-sent.
+    last_firewall_status: Option<FirewallStatus>,
 }
 
 impl Gateway {
@@ -205,7 +213,14 @@ impl Gateway {
         config: Config,
         wgapi: impl WireguardInterfaceApi + Send + Sync + 'static,
     ) -> Result<Self, GatewayError> {
-        let firewall = Firewall::new(config.masquerade, config.fw_priority);
+        let mut firewall = Firewall::new(config.masquerade, config.fw_priority);
+        if config.disable_firewall_management {
+            warn!(
+                "Firewall management is disabled (XGUARD_DISABLE_FW_MGMT): this gateway does not \
+                enforce the location's firewall policy, masquerade or SNAT"
+            );
+            firewall = firewall.unmanaged();
+        }
         Ok(Self {
             config,
             firewall,
@@ -215,6 +230,8 @@ impl Gateway {
             connected: Arc::new(AtomicBool::new(false)),
             client_tx: None,
             tls_config: None,
+            peers_withheld: false,
+            last_firewall_status: None,
         })
     }
 
@@ -232,6 +249,8 @@ impl Gateway {
         // Reset connection state.
         self.interface_configuration = None;
         self.peers.clear();
+        self.peers_withheld = false;
+        self.last_firewall_status = None;
         self.client_tx = None;
         self.connected.store(false, Ordering::Relaxed);
     }
@@ -293,19 +312,119 @@ impl Gateway {
         })
     }
 
+    /// Source networks of the configured peers, for the firewall's conntrack flush.
+    fn peer_sources(&self) -> Vec<Source> {
+        self.peers
+            .values()
+            .flat_map(|peer| &peer.allowed_ips)
+            .filter_map(|entry| IpAddrMask::from_str(entry).ok())
+            .filter_map(|mask| Source::new(mask.address, mask.cidr))
+            .collect()
+    }
+
+    /// Whether peers must be kept off the interface: Core asked for a policy that drops
+    /// unmatched traffic and it could not be applied.
+    fn must_withhold_peers(&self) -> bool {
+        self.config.firewall_fail_closed && self.firewall.deny_policy_not_enforced()
+    }
+
+    /// Adds or removes the stored peers to match [`Self::must_withhold_peers`].
+    fn reconcile_withheld_peers(&mut self) {
+        let withhold = self.must_withhold_peers();
+        if withhold == self.peers_withheld {
+            return;
+        }
+        let wgapi = self.wgapi.lock().expect("Failed to lock Gateway::wgapi");
+        if withhold {
+            error!(
+                "The firewall policy for this location drops unmatched traffic but could not be \
+                applied; removing all {} peers until it is in force (XGUARD_FIREWALL_FAIL_CLOSED)",
+                self.peers.len()
+            );
+            for peer in self.peers.values() {
+                match xguard_wireguard_rs::key::Key::try_from(peer.pubkey.as_str()) {
+                    Ok(key) => {
+                        if let Err(err) = wgapi.remove_peer(&key) {
+                            error!("Failed to remove peer {}: {err}", peer.pubkey);
+                        }
+                    }
+                    Err(err) => error!("Invalid public key {}: {err}", peer.pubkey),
+                }
+            }
+        } else {
+            info!(
+                "The firewall is in force again; restoring {} peers",
+                self.peers.len()
+            );
+            for peer in self.peers.values() {
+                match xguard_wireguard_rs::peer::Peer::try_from(peer.clone()) {
+                    Ok(peer) => {
+                        if let Err(err) = wgapi.configure_peer(&peer) {
+                            error!("Failed to restore peer {}: {err}", peer.public_key);
+                        }
+                    }
+                    Err(err) => error!("Skipping invalid peer {}: {err}", peer.pubkey),
+                }
+            }
+        }
+        drop(wgapi);
+        self.peers_withheld = withhold;
+    }
+
+    /// Sends the firewall status to Core. Unless `always`, only when it changed.
+    fn report_firewall(&mut self, always: bool) {
+        let status = self.firewall.status(self.peers_withheld);
+        if !always && self.last_firewall_status.as_ref() == Some(&status) {
+            return;
+        }
+        if self.client_tx.is_none() {
+            return;
+        }
+        self.send_to_client(&CoreRequest {
+            id: 0,
+            payload: Some(core_request::Payload::FirewallStatus(status.clone())),
+        });
+        self.last_firewall_status = Some(status);
+    }
+
+    /// After any attempt to apply the firewall: enforce the fail-closed rule and tell Core.
+    fn after_firewall_change(&mut self, always_report: bool) {
+        self.reconcile_withheld_peers();
+        self.report_firewall(always_report);
+    }
+
+    /// Retries a firewall that failed to apply. Called periodically.
+    pub(crate) fn retry_firewall(&mut self) {
+        if self.firewall.retry() {
+            self.after_firewall_change(false);
+        }
+    }
+
     /// Performs complete interface reconfiguration based on `configuration` object.
     /// Called when gateway (re)connects to gRPC endpoint and retrieves complete
     /// network and peers data.
     pub(crate) fn configure(
         &mut self,
-        new_configuration: Configuration,
+        mut new_configuration: Configuration,
     ) -> Result<(), GatewayError> {
         debug!(
-            "Received configuration, reconfiguring WireGuard interface {} (addresses: {:?})",
-            new_configuration.name, new_configuration.addresses
+            "Received configuration, reconfiguring WireGuard interface {} for location {} \
+            (addresses: {:?})",
+            self.config.ifname, new_configuration.name, new_configuration.addresses
         );
 
         trace!("Received configuration: {new_configuration:?}");
+
+        // A peer whose keys don't parse is left out rather than configured with some other key.
+        new_configuration.peers.retain(|peer| {
+            match xguard_wireguard_rs::peer::Peer::try_from(peer.clone()) {
+                Ok(_) => true,
+                Err(err) => {
+                    error!("Ignoring peer {} from Core: {err}", peer.pubkey);
+                    false
+                }
+            }
+        });
 
         // configure() is the sole owner of interface existence; recreate it if
         // it was removed (e.g. by purge during a disconnect).
@@ -314,46 +433,78 @@ impl Gateway {
             if wgapi.read_interface_data().is_err() {
                 info!(
                     "WireGuard interface {} is not present, creating it",
-                    new_configuration.name
+                    self.config.ifname
                 );
                 wgapi.create_interface()?;
             }
         }
 
+        // The firewall goes in before the peers, so they never get an unfiltered window. Its
+        // rules match the WireGuard interface, which is this gateway's `ifname`; the location
+        // name Core sends is only a label.
+        let firewall_policy = new_configuration.firewall.take();
+        {
+            let mut sources: Vec<Source> = new_configuration
+                .peers
+                .iter()
+                .flat_map(|peer| &peer.allowed_ips)
+                .filter_map(|entry| IpAddrMask::from_str(entry).ok())
+                .filter_map(|mask| Source::new(mask.address, mask.cidr))
+                .collect();
+            // Peers being replaced may still have connections open.
+            sources.extend(self.peer_sources());
+            self.firewall.set_sources(sources);
+        }
+        // A firewall that fails to apply keeps the previous ruleset; the failure is reported to
+        // Core, and with a default-drop policy the peers are withheld (see below).
+        if let Err(err) = self
+            .firewall
+            .configure(&self.config.ifname, firewall_policy)
+        {
+            error!("Failed to apply the firewall: {err}");
+        }
+        let withhold = self.must_withhold_peers();
+
         // check if new configuration is different than current one
         let new_interface_configuration = new_configuration.clone().into();
 
         if self.is_interface_config_changed(&new_interface_configuration, &new_configuration.peers)
+            || withhold != self.peers_withheld
         {
             debug!(
                 "Received configuration is different than the current one. Reconfiguring interface."
             );
-            let config =
+            let mut config =
                 xguard_wireguard_rs::InterfaceConfiguration::from(new_configuration.clone());
+            config.name.clone_from(&self.config.ifname);
+            if withhold {
+                error!(
+                    "The firewall policy for this location drops unmatched traffic but could not \
+                    be applied; configuring the interface without its {} peers \
+                    (XGUARD_FIREWALL_FAIL_CLOSED)",
+                    config.peers.len()
+                );
+                config.peers.clear();
+            }
 
             self.wgapi.lock().unwrap().configure_interface(&config)?;
             info!(
                 "Reconfigured WireGuard interface {} (addresses: {:?})",
-                new_configuration.name, new_configuration.addresses
+                self.config.ifname, new_configuration.addresses
             );
             trace!("Reconfigured WireGuard interface. Configuration: {new_configuration:?}");
             // store new configuration and peers
             self.interface_configuration = Some(new_interface_configuration);
             self.replace_peers(new_configuration.peers);
+            self.peers_withheld = withhold;
         } else {
             debug!(
                 "Received configuration is identical to the current one. Skipping interface \
                 reconfiguration."
             );
         }
-
-        // A firewall that fails to apply keeps the previous ruleset; the VPN itself stays up.
-        if let Err(err) = self
-            .firewall
-            .configure(&new_configuration.name, new_configuration.firewall)
-        {
-            error!("Failed to apply the firewall: {err}");
-        }
+        self.firewall.set_sources(self.peer_sources());
+        self.after_firewall_change(true);
 
         Ok(())
     }
@@ -381,6 +532,7 @@ impl Gateway {
                 if UpdateType::try_from(update.update_type) == Ok(UpdateType::Delete) {
                     debug!("Deleting peer {peer_config:?}");
                     self.peers.remove(&peer_config.pubkey);
+                    self.firewall.set_sources(self.peer_sources());
                     match peer_config.pubkey.as_str().try_into() {
                         Ok(key) => {
                             if let Err(err) = self.wgapi.lock().unwrap().remove_peer(&key) {
@@ -401,27 +553,40 @@ impl Gateway {
                         "Updating peer {peer_config:?}, update type: {}",
                         update.update_type
                     );
+                    let peer = match xguard_wireguard_rs::peer::Peer::try_from(peer_config.clone())
+                    {
+                        Ok(peer) => peer,
+                        Err(err) => {
+                            error!("Ignoring update of peer {}: {err}", peer_config.pubkey);
+                            return;
+                        }
+                    };
                     self.peers
                         .insert(peer_config.pubkey.clone(), peer_config.clone());
-                    if let Err(err) = self
-                        .wgapi
-                        .lock()
-                        .unwrap()
-                        .configure_peer(&peer_config.into())
-                    {
+                    self.firewall.set_sources(self.peer_sources());
+                    if self.peers_withheld {
+                        debug!(
+                            "Peer {} stored but not configured: peers are withheld until the \
+                            firewall is in force",
+                            peer_config.pubkey
+                        );
+                    } else if let Err(err) = self.wgapi.lock().unwrap().configure_peer(&peer) {
                         error!("Failed to update peer: {err}");
                     }
                 }
             }
             Some(update::Update::Firewall(policy)) => {
+                self.firewall.set_sources(self.peer_sources());
                 if let Err(err) = self.firewall.set_policy(Some(policy)) {
                     error!("Failed to apply the firewall policy, keeping the previous one: {err}");
                 }
+                self.after_firewall_change(true);
             }
             Some(update::Update::DisableFirewall(())) => {
                 if let Err(err) = self.firewall.set_policy(None) {
                     error!("Failed to turn the firewall off: {err}");
                 }
+                self.after_firewall_change(true);
             }
             _ => warn!("Unsupported kind of update: {update:?}"),
         }
@@ -437,6 +602,13 @@ pub async fn run_stats(gateway: Arc<Mutex<Gateway>>, period: Duration) {
     loop {
         // Wait until next iteration.
         interval.tick().await;
+
+        // A firewall that failed to apply (nft busy, module missing) is retried here, so a
+        // location doesn't stay unfiltered until Core happens to send another policy.
+        gateway
+            .lock()
+            .expect("Stats thread failed to lock gateway")
+            .retry_firewall();
 
         // FIXME: the whole thread should only run when core is connected
         // Skip stats if not connected.
