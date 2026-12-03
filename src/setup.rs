@@ -2,7 +2,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,8 +13,9 @@ use tokio::{
     fs::OpenOptions,
     io::AsyncWriteExt,
     sync::{mpsc, oneshot},
+    time::Instant,
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, transport::Server};
 use tower::ServiceBuilder;
 use tracing::instrument;
@@ -26,6 +27,7 @@ use crate::{
     config::{AdoptionToken, Config},
     error::GatewayError,
     gateway::TlsConfig,
+    logging::LOCAL_LOG_TARGET,
     proto::{
         common::{CertBundle, CertificateInfo, DerPayload, LogEntry},
         gateway::gateway_setup_server,
@@ -37,6 +39,168 @@ const AUTH_HEADER: &str = "authorization";
 /// the bearer token, which Core generates fresh for every setup session.
 pub(crate) const ADOPTION_TOKEN_HEADER: &str = "x-xguard-adoption-token";
 type LogsReceiver = Arc<tokio::sync::Mutex<mpsc::Receiver<LogEntry>>>;
+
+/// Where a generated adoption token is kept (mode 0600) until adoption succeeds.
+pub const ADOPTION_TOKEN_NAME: &str = "adoption_token";
+/// Random bytes in a generated adoption token (hex encoded, so twice as many characters).
+const GENERATED_ADOPTION_TOKEN_BYTES: usize = 20;
+/// A setup session that makes no progress for this long is dropped, so a stalled or abandoned
+/// `Start` stream cannot keep the gateway from being adopted.
+#[cfg(not(test))]
+const SETUP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const SETUP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Log lines buffered for Core's `Start` stream; a Core that does not read loses lines.
+const SETUP_LOG_BUFFER: usize = 256;
+
+/// Where this gateway's adoption token came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AdoptionTokenSource {
+    /// `XGUARD_GATEWAY_ADOPTION_TOKEN`, `--adoption-token` or the configuration file.
+    Configured,
+    /// The token file in the certificate directory; removed once adoption succeeds.
+    Stored(PathBuf),
+}
+
+/// The secret Core must present to adopt this gateway.
+#[derive(Clone)]
+pub(crate) struct ResolvedAdoptionToken {
+    value: AdoptionToken,
+    source: AdoptionTokenSource,
+}
+
+impl ResolvedAdoptionToken {
+    #[cfg(test)]
+    pub(crate) fn configured(value: &str) -> Self {
+        Self {
+            value: value.parse().expect("valid test token"),
+            source: AdoptionTokenSource::Configured,
+        }
+    }
+
+    /// Deletes a stored token after adoption, so the next adoption needs a new one.
+    async fn consume(&self) {
+        if let AdoptionTokenSource::Stored(path) = &self.source {
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => debug!("Removed used adoption token file {}", path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => warn!(
+                    "Failed to remove used adoption token file {}: {err}",
+                    path.display()
+                ),
+            }
+        }
+    }
+}
+
+fn generate_adoption_token() -> Result<String, GatewayError> {
+    let mut bytes = [0_u8; GENERATED_ADOPTION_TOKEN_BYTES];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| GatewayError::SetupError("system random number generator failed".into()))?;
+    Ok(bytes.iter().fold(String::new(), |mut out, byte| {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+        out
+    }))
+}
+
+/// Whether the adoption token was passed as a command-line argument, which every local user
+/// can read from `/proc/<pid>/cmdline`.
+pub(crate) fn token_on_command_line<S: AsRef<str>>(args: &[S]) -> bool {
+    args.iter().skip(1).any(|arg| {
+        let arg = arg.as_ref();
+        arg == "--adoption-token" || arg.starts_with("--adoption-token=")
+    })
+}
+
+/// Finds the adoption token: the configured one if set, else the one stored in the certificate
+/// directory, else a new random one, stored there (mode 0600) and printed once to the local log
+/// only (never forwarded to Core with the setup logs). Adoption always requires a token.
+pub(crate) async fn resolve_adoption_token(
+    configured: Option<&AdoptionToken>,
+    cert_dir: &Path,
+    args: &[String],
+) -> Result<ResolvedAdoptionToken, GatewayError> {
+    if let Some(value) = configured {
+        if token_on_command_line(args) {
+            warn!(
+                "The adoption token was passed with --adoption-token, which every local user can \
+                 read from /proc/{}/cmdline; set XGUARD_GATEWAY_ADOPTION_TOKEN or the \
+                 configuration file instead",
+                std::process::id()
+            );
+        }
+        info!("Gateway adoption requires the configured adoption token");
+        return Ok(ResolvedAdoptionToken {
+            value: value.clone(),
+            source: AdoptionTokenSource::Configured,
+        });
+    }
+
+    let path = cert_dir.join(ADOPTION_TOKEN_NAME);
+    match tokio::fs::read_to_string(&path).await {
+        Ok(stored) if !stored.trim().is_empty() => {
+            let value = stored.parse::<AdoptionToken>().map_err(|err| {
+                GatewayError::SetupError(format!(
+                    "Invalid adoption token in {}: {err}",
+                    path.display()
+                ))
+            })?;
+            info!(
+                "Gateway adoption requires the adoption token stored in {} (printed in the local \
+                 log when it was created)",
+                path.display()
+            );
+            return Ok(ResolvedAdoptionToken {
+                value,
+                source: AdoptionTokenSource::Stored(path),
+            });
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(GatewayError::SetupError(format!(
+                "Cannot read adoption token file {}: {err}",
+                path.display()
+            )));
+        }
+    }
+
+    let value = generate_adoption_token()?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&path).await.map_err(|err| {
+        GatewayError::SetupError(format!(
+            "Cannot create adoption token file {}: {err}",
+            path.display()
+        ))
+    })?;
+    file.write_all(value.as_bytes()).await?;
+    file.flush().await?;
+    info!(
+        target: LOCAL_LOG_TARGET,
+        "Gateway adoption token: {value} - enter it in Core when adopting this gateway (also \
+         stored in {})",
+        path.display()
+    );
+    Ok(ResolvedAdoptionToken {
+        value: value.parse().map_err(GatewayError::SetupError)?,
+        source: AdoptionTokenSource::Stored(path),
+    })
+}
+
+/// The one setup session Core may have open.
+struct SetupSession {
+    id: u64,
+    bearer: String,
+    last_activity: Instant,
+    /// Ends this session's log stream when a newer session replaces it.
+    stop: Option<oneshot::Sender<()>>,
+}
 
 /// Compares two secrets without leaking where they differ through timing.
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -177,8 +341,10 @@ pub async fn run_setup(
     config: &Config,
     logs_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<LogEntry>>>,
 ) -> Result<TlsConfig, GatewayError> {
-    let setup_server = GatewaySetupServer::new(logs_rx, config.cert_dir.clone())
-        .with_adoption_token(config.adoption_token.clone());
+    let args: Vec<String> = std::env::args().collect();
+    let adoption_token =
+        resolve_adoption_token(config.adoption_token.as_ref(), &config.cert_dir, &args).await?;
+    let setup_server = GatewaySetupServer::new(logs_rx, config.cert_dir.clone(), adoption_token);
     let tls_config = setup_server.await_setup(config).await?;
     Ok(tls_config)
 }
@@ -186,8 +352,9 @@ pub async fn run_setup(
 pub struct GatewaySetupServer {
     key_pair: Arc<Mutex<Option<xguard_certs::RcGenKeyPair>>>,
     logs_rx: LogsReceiver,
-    current_session_token: Arc<Mutex<Option<String>>>,
-    expected_adoption_token: Option<AdoptionToken>,
+    session: Arc<Mutex<Option<SetupSession>>>,
+    next_session_id: Arc<AtomicU64>,
+    expected_adoption_token: ResolvedAdoptionToken,
     setup_tx: Arc<tokio::sync::Mutex<Option<oneshot::Sender<TlsConfig>>>>,
     setup_rx: Arc<tokio::sync::Mutex<oneshot::Receiver<TlsConfig>>>,
     adoption_expired: Arc<AtomicBool>,
@@ -199,7 +366,8 @@ impl Clone for GatewaySetupServer {
         Self {
             key_pair: Arc::clone(&self.key_pair),
             logs_rx: Arc::clone(&self.logs_rx),
-            current_session_token: Arc::clone(&self.current_session_token),
+            session: Arc::clone(&self.session),
+            next_session_id: Arc::clone(&self.next_session_id),
             expected_adoption_token: self.expected_adoption_token.clone(),
             setup_tx: Arc::clone(&self.setup_tx),
             setup_rx: Arc::clone(&self.setup_rx),
@@ -211,13 +379,18 @@ impl Clone for GatewaySetupServer {
 
 impl GatewaySetupServer {
     #[must_use]
-    pub fn new(logs_rx: LogsReceiver, cert_dir: PathBuf) -> Self {
+    pub(crate) fn new(
+        logs_rx: LogsReceiver,
+        cert_dir: PathBuf,
+        adoption_token: ResolvedAdoptionToken,
+    ) -> Self {
         let (setup_tx, setup_rx) = oneshot::channel();
         Self {
             key_pair: Arc::new(Mutex::new(None)),
             logs_rx,
-            current_session_token: Arc::new(Mutex::new(None)),
-            expected_adoption_token: None,
+            session: Arc::new(Mutex::new(None)),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            expected_adoption_token: adoption_token,
             setup_tx: Arc::new(tokio::sync::Mutex::new(Some(setup_tx))),
             setup_rx: Arc::new(tokio::sync::Mutex::new(setup_rx)),
             adoption_expired: Arc::new(AtomicBool::new(false)),
@@ -225,30 +398,22 @@ impl GatewaySetupServer {
         }
     }
 
-    /// Requires Core to present `token` before it may adopt this gateway.
-    #[must_use]
-    pub fn with_adoption_token(mut self, token: Option<AdoptionToken>) -> Self {
-        self.expected_adoption_token = token;
-        self
-    }
-
     pub async fn await_setup(&self, config: &Config) -> Result<TlsConfig, GatewayError> {
         let mut server_builder = Server::builder();
         let mut server_config = None;
         let setup_rx = Arc::clone(&self.setup_rx);
 
-        let addr = config.grpc_socket();
+        let addr = config.setup_socket();
         let adoption_timeout = config.adoption_timeout();
         info!(
             "Starting Gateway setup server on {addr} and awaiting configuration from Core for {} min",
             adoption_timeout.as_secs() / 60
         );
-        if self.expected_adoption_token.is_none() && !addr.ip().is_loopback() {
+        if !addr.ip().is_loopback() {
             warn!(
-                "Gateway adoption is listening on {addr} without XGUARD_GATEWAY_ADOPTION_TOKEN: \
-                any host that reaches this port before Core can adopt the gateway and receive \
-                its VPN configuration. Set XGUARD_GATEWAY_ADOPTION_TOKEN and enter the same value \
-                in Core."
+                "Gateway adoption listens on {addr} over plain gRPC; the adoption token keeps \
+                 other hosts from adopting the gateway, but use a trusted network or set \
+                 XGUARD_GATEWAY_SETUP_BIND_ADDRESS to the interface Core connects to"
             );
         }
 
@@ -296,50 +461,133 @@ impl GatewaySetupServer {
         })
     }
 
-    fn is_setup_in_progress(&self) -> bool {
-        let in_progress = self
-            .current_session_token
+    fn lock_session(&self) -> std::sync::MutexGuard<'_, Option<SetupSession>> {
+        self.session
             .lock()
-            .expect("Failed to acquire lock on current session token during gateway setup")
-            .is_some();
-        debug!("Setup in progress check: {in_progress}");
-        in_progress
+            .expect("Failed to acquire lock on the gateway setup session")
     }
 
+    #[cfg(test)]
+    fn is_setup_in_progress(&self) -> bool {
+        self.lock_session().is_some()
+    }
+
+    /// Ends the current session, whichever it is.
     fn clear_setup_session(&self) {
         debug!("Terminating setup session");
-        self.current_session_token
-            .lock()
-            .expect("Failed to acquire lock on current session token during gateway setup")
-            .take();
-        debug!("Setup session terminated");
+        self.lock_session().take();
     }
 
-    fn initialize_setup_session(&self, token: String) {
-        debug!("Establishing new setup session with Core");
-        self.current_session_token
-            .lock()
-            .expect("Failed to acquire lock on current session token during gateway setup")
-            .replace(token);
-        debug!("Setup session established");
+    /// Ends session `id` if it is still the current one.
+    fn clear_setup_session_id(&self, id: u64) {
+        let mut session = self.lock_session();
+        if session.as_ref().is_some_and(|current| current.id == id) {
+            session.take();
+            debug!("Setup session {id} terminated");
+        }
     }
 
+    /// Opens a new session for `bearer`, replacing (and ending) an earlier one. Only called
+    /// after the adoption token was checked, so a stalled session can be replaced by Core but
+    /// not by a stranger.
+    fn initialize_setup_session(&self, bearer: String) -> (u64, oneshot::Receiver<()>) {
+        let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let previous = self.lock_session().replace(SetupSession {
+            id,
+            bearer,
+            last_activity: Instant::now(),
+            stop: Some(stop_tx),
+        });
+        if let Some(mut previous) = previous {
+            warn!("A new authenticated setup request replaces the setup session in progress");
+            if let Some(stop) = previous.stop.take() {
+                let _ = stop.send(());
+            }
+        }
+        debug!("Setup session {id} established");
+        (id, stop_rx)
+    }
+
+    /// When session `id` goes idle, or `None` once it is no longer current.
+    fn session_idle_deadline(&self, id: u64) -> Option<Instant> {
+        self.lock_session()
+            .as_ref()
+            .filter(|current| current.id == id)
+            .map(|current| current.last_activity + SETUP_SESSION_IDLE_TIMEOUT)
+    }
+
+    /// Checks `token` against the current session in constant time and counts the call as
+    /// activity.
     fn verify_session_token(&self, token: &str) -> bool {
-        debug!("Validating setup session authorization");
-        let is_valid = (*self
-            .current_session_token
-            .lock()
-            .expect("Failed to acquire lock on current session token during gateway setup"))
-        .as_ref()
-        .is_some_and(|t| t == token);
+        let mut session = self.lock_session();
+        let Some(current) = session.as_mut() else {
+            return false;
+        };
+        let is_valid = constant_time_eq(&current.bearer, token);
+        if is_valid {
+            current.last_activity = Instant::now();
+        }
         debug!("Authorization validation result: {is_valid}");
         is_valid
+    }
+
+    /// Forwards gateway logs to Core until Core goes away, the session is replaced, or it
+    /// idles out. Waits on the channel (`recv().await`) instead of polling it.
+    async fn forward_logs(
+        self,
+        id: u64,
+        tx: mpsc::Sender<Result<LogEntry, Status>>,
+        mut stop_rx: oneshot::Receiver<()>,
+    ) {
+        loop {
+            let Some(deadline) = self.session_idle_deadline(id) else {
+                if stop_rx.try_recv().is_ok() {
+                    let _ = tx.try_send(Err(Status::aborted("Replaced by a newer setup session")));
+                }
+                debug!("Setup session {id} ended; closing its log stream");
+                break;
+            };
+            tokio::select! {
+                _ = &mut stop_rx => {
+                    debug!("Setup session {id} was replaced; closing its log stream");
+                    let _ = tx.try_send(Err(Status::aborted("Replaced by a newer setup session")));
+                    break;
+                }
+                () = tx.closed() => {
+                    debug!("Core closed the log stream of setup session {id}");
+                    break;
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    if self.session_idle_deadline(id).is_some_and(|d| d <= Instant::now()) {
+                        warn!(
+                            "Setup session made no progress for {SETUP_SESSION_IDLE_TIMEOUT:?}; \
+                             dropping it"
+                        );
+                        let _ = tx.try_send(Err(Status::deadline_exceeded("Setup session timed out")));
+                        break;
+                    }
+                }
+                entry = async { self.logs_rx.lock().await.recv().await } => {
+                    let Some(entry) = entry else {
+                        debug!("Logs receiver disconnected");
+                        break;
+                    };
+                    // Best effort: a Core that does not read loses lines instead of stalling.
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Ok(entry)) {
+                        debug!("gRPC log stream receiver disconnected");
+                        break;
+                    }
+                }
+            }
+        }
+        self.clear_setup_session_id(id);
     }
 }
 
 #[tonic::async_trait]
 impl gateway_setup_server::GatewaySetup for GatewaySetupServer {
-    type StartStream = UnboundedReceiverStream<Result<LogEntry, Status>>;
+    type StartStream = ReceiverStream<Result<LogEntry, Status>>;
 
     #[instrument(skip(self, request))]
     async fn start(&self, request: Request<()>) -> Result<Response<Self::StartStream>, Status> {
@@ -349,71 +597,34 @@ impl gateway_setup_server::GatewaySetup for GatewaySetupServer {
             error!("{error_message}");
             return Err(Status::failed_precondition(error_message));
         }
-        if self.is_setup_in_progress() {
-            error!("Setup already in progress, rejecting new setup request");
-            return Err(Status::resource_exhausted("Setup already in progress"));
+
+        // The adoption token first: without it nobody may start or replace a session.
+        let presented = request
+            .metadata()
+            .get(ADOPTION_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !constant_time_eq(presented, self.expected_adoption_token.value.expose()) {
+            error!("Rejected setup Start request with a missing or invalid adoption token");
+            return Err(Status::unauthenticated("Missing or invalid adoption token"));
         }
 
-        debug!("Authenticating setup session with Core");
         let token = request
             .metadata()
             .get(AUTH_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
+            .filter(|token| !token.is_empty())
             .ok_or_else(|| Status::unauthenticated("Missing or invalid authorization token"))?;
 
-        if let Some(expected) = &self.expected_adoption_token {
-            let presented = request
-                .metadata()
-                .get(ADOPTION_TOKEN_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default();
-            if !constant_time_eq(presented, expected.expose()) {
-                error!("Rejected setup Start request with a missing or invalid adoption token");
-                return Err(Status::unauthenticated("Missing or invalid adoption token"));
-            }
-        }
-
         debug!("Setup session authenticated successfully");
-        self.initialize_setup_session(token.to_string());
+        let (id, stop_rx) = self.initialize_setup_session(token.to_string());
 
-        debug!("Preparing to forward Gateway logs to Core in real-time");
-        let logs_rx = self.logs_rx.clone();
-
-        let (tx, rx) = mpsc::unbounded_channel();
-        let self_clone = self.clone();
-
-        debug!("Starting log streaming to Core");
-        tokio::spawn(async move {
-            loop {
-                let maybe_log_entry = logs_rx.lock().await.try_recv();
-                match maybe_log_entry {
-                    Ok(log_entry) => {
-                        if tx.send(Ok(log_entry)).is_err() {
-                            debug!(
-                                "Failed to send log entry to gRPC stream: receiver disconnected"
-                            );
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                        if tx.is_closed() {
-                            debug!("gRPC stream receiver disconnected");
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        debug!("Logs receiver disconnected");
-                        break;
-                    }
-                }
-            }
-            self_clone.clear_setup_session();
-        });
+        let (tx, rx) = mpsc::channel(SETUP_LOG_BUFFER);
+        tokio::spawn(self.clone().forward_logs(id, tx, stop_rx));
 
         debug!("Log stream established, Core will now receive real-time Gateway logs");
-        Ok(Response::new(UnboundedReceiverStream::new(rx)))
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     #[instrument(skip(self, request))]
@@ -620,6 +831,7 @@ impl gateway_setup_server::GatewaySetup for GatewaySetupServer {
 
         debug!("Setup process completed successfully, cleaning up temporary session");
         self.clear_setup_session();
+        self.expected_adoption_token.consume().await;
 
         debug!("Confirming successful setup to Core");
         Ok(Response::new(()))
@@ -634,9 +846,29 @@ mod tests {
     use crate::proto::gateway::gateway_setup_server::GatewaySetup;
 
     fn test_server(adoption_token: Option<&str>, cert_dir: PathBuf) -> GatewaySetupServer {
-        let (_tx, rx) = mpsc::channel(4);
-        GatewaySetupServer::new(Arc::new(tokio::sync::Mutex::new(rx)), cert_dir)
-            .with_adoption_token(adoption_token.map(|t| t.parse().unwrap()))
+        test_server_with_logs(adoption_token, cert_dir).0
+    }
+
+    fn test_server_with_logs(
+        adoption_token: Option<&str>,
+        cert_dir: PathBuf,
+    ) -> (GatewaySetupServer, mpsc::Sender<LogEntry>) {
+        let (tx, rx) = mpsc::channel(4);
+        let server = GatewaySetupServer::new(
+            Arc::new(tokio::sync::Mutex::new(rx)),
+            cert_dir,
+            ResolvedAdoptionToken::configured(adoption_token.unwrap_or("gateway-secret")),
+        );
+        (server, tx)
+    }
+
+    fn start_with(bearer: &str, adoption_token: &str) -> Request<()> {
+        let mut req = Request::new(());
+        req.metadata_mut()
+            .insert(AUTH_HEADER, format!("Bearer {bearer}").parse().unwrap());
+        req.metadata_mut()
+            .insert(ADOPTION_TOKEN_HEADER, adoption_token.parse().unwrap());
+        req
     }
 
     fn start_request(adoption_token: Option<&str>) -> Request<()> {
@@ -674,10 +906,135 @@ mod tests {
         );
     }
 
+    /// Attack: with no token configured, any host reaching the setup port first could adopt
+    /// the gateway. Now a random token is generated, stored 0600 and required.
     #[tokio::test]
-    async fn start_without_a_configured_token_accepts_any_core() {
-        let server = test_server(None, std::env::temp_dir());
-        assert!(server.start(start_request(None)).await.is_ok());
+    async fn a_token_is_generated_stored_privately_and_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = vec!["xguard-gateway".to_owned()];
+        let generated = resolve_adoption_token(None, dir.path(), &args)
+            .await
+            .unwrap();
+        let stored_path = dir.path().join(ADOPTION_TOKEN_NAME);
+        let stored = std::fs::read_to_string(&stored_path).unwrap();
+        assert_eq!(stored, generated.value.expose());
+        assert_eq!(stored.len(), GENERATED_ADOPTION_TOKEN_BYTES * 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&stored_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // The next start reuses it; a configured token wins.
+        let again = resolve_adoption_token(None, dir.path(), &args)
+            .await
+            .unwrap();
+        assert_eq!(again.value.expose(), stored);
+        let configured: AdoptionToken = "from-env".parse().unwrap();
+        let chosen = resolve_adoption_token(Some(&configured), dir.path(), &args)
+            .await
+            .unwrap();
+        assert_eq!(chosen.value.expose(), "from-env");
+
+        // Without the token nobody may start, with it Core may.
+        let (tx, rx) = mpsc::channel(4);
+        let server = GatewaySetupServer::new(
+            Arc::new(tokio::sync::Mutex::new(rx)),
+            dir.path().to_path_buf(),
+            generated.clone(),
+        );
+        drop(tx);
+        assert_eq!(
+            server
+                .start(start_request(None))
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert!(server.start(start_request(Some(&stored))).await.is_ok());
+        // Used up once adoption succeeds.
+        generated.consume().await;
+        assert!(!stored_path.exists());
+    }
+
+    #[test]
+    fn a_token_on_the_command_line_is_noticed() {
+        assert!(token_on_command_line(&["gw", "--adoption-token", "x"]));
+        assert!(token_on_command_line(&["gw", "--adoption-token=x"]));
+        assert!(!token_on_command_line(&["gw", "--ifname", "wg0"]));
+        assert!(!token_on_command_line(&["--adoption-token"]));
+    }
+
+    /// Attack: a stalled `Start` stream (opened and abandoned) kept the gateway from ever being
+    /// adopted. Core can replace it with a new authenticated `Start`, and it idles out.
+    #[tokio::test]
+    async fn a_stalled_session_is_replaced_or_times_out() {
+        use tokio_stream::StreamExt;
+        let (server, _logs) = test_server_with_logs(None, std::env::temp_dir());
+        let mut stalled = server
+            .start(start_with("first", "gateway-secret"))
+            .await
+            .unwrap()
+            .into_inner();
+        // A stranger without the adoption token cannot replace it.
+        assert_eq!(
+            server
+                .start(start_with("stranger", "wrong"))
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        let mut second = server
+            .start(start_with("second", "gateway-secret"))
+            .await
+            .unwrap()
+            .into_inner();
+        let ended = tokio::time::timeout(Duration::from_secs(2), stalled.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.unwrap_err().code(), tonic::Code::Aborted);
+        assert!(server.verify_session_token("second"));
+        assert!(!server.verify_session_token("first"));
+        assert!(!server.verify_session_token("secon"));
+        // No progress for the idle timeout: the session is dropped.
+        let ended = tokio::time::timeout(Duration::from_secs(3), second.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!server.is_setup_in_progress());
+    }
+
+    #[tokio::test]
+    async fn logs_are_forwarded_as_they_arrive() {
+        use tokio_stream::StreamExt;
+        let (server, logs) = test_server_with_logs(None, std::env::temp_dir());
+        let mut stream = server
+            .start(start_with("bearer", "gateway-secret"))
+            .await
+            .unwrap()
+            .into_inner();
+        logs.send(LogEntry {
+            message: "hello core".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let entry = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.message, "hello core");
     }
 
     #[test]
@@ -719,7 +1076,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xguard-gw-setup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let server = test_server(None, dir.clone());
-        server.initialize_setup_session("session-token".to_owned());
+        let _session = server.initialize_setup_session("session-token".to_owned());
         *server.key_pair.lock().unwrap() = Some(own_key);
 
         let status = server
@@ -742,7 +1099,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xguard-gw-setup-ok-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let server = test_server(None, dir.clone());
-        server.initialize_setup_session("session-token".to_owned());
+        let _session = server.initialize_setup_session("session-token".to_owned());
         *server.key_pair.lock().unwrap() = Some(own_key);
 
         server
