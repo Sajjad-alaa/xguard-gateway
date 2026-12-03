@@ -1,13 +1,16 @@
 //! Rendering a [`Policy`] as one nftables JSON transaction, and applying it.
 //!
-//! XGuard owns a single table, `inet xguard`. Every apply replaces that whole table in one
-//! transaction (add, delete, re-create), so the kernel switches from the old ruleset to the new
-//! one atomically and other tables on the host are never touched.
+//! Each gateway process owns one table per WireGuard interface, `inet xguard_<ifname>`
+//! ([`table_name`]), so several gateways on one host (one per location) never replace each
+//! other's firewall. Every apply replaces only that table in one transaction (add, delete,
+//! re-create), so the kernel switches from the old ruleset to the new one atomically and other
+//! tables on the host are never touched. Older gateways used one shared table, `inet xguard`
+//! ([`LEGACY_TABLE`]); it is removed only when every interface it filters is this gateway's.
 //!
 //! Layout:
 //!
 //! ```text
-//! table inet xguard
+//! table inet xguard_<ifname>
 //!   set s<id>_v4 / s<id>_v6        interval sets with the policy's address ranges
 //!   chain input   (filter hook)    iifname <wg> jump vpn
 //!   chain forward (filter hook)    iifname <wg> jump vpn
@@ -26,9 +29,38 @@ use serde_json::{Value, json};
 
 use super::policy::{Action, AddressSet, Policy, Rule};
 
-pub const TABLE: &str = "xguard";
+/// The table older gateways shared between all locations on a host.
+pub const LEGACY_TABLE: &str = "xguard";
+/// Placeholder while rendering; [`render`] scopes every object to the interface's table.
+const TABLE: &str = "xguard";
 const FAMILY: &str = "inet";
 const POLICY_CHAIN: &str = "vpn";
+
+/// The interface's table: `xguard_<ifname>`, with characters other than ASCII letters, digits
+/// and `_` replaced by `_` plus a hash of the real name when anything was replaced, so
+/// `wg-0` and `wg_0` never share a table.
+#[must_use]
+pub fn table_name(interface: &str) -> String {
+    let sanitized: String = interface
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized == interface {
+        format!("xguard_{sanitized}")
+    } else {
+        // FNV-1a: stable across builds, no dependency.
+        let hash = interface.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        format!("xguard_{sanitized}_{hash:08x}")
+    }
+}
 
 /// What the table should contain.
 pub struct Ruleset<'a> {
@@ -238,6 +270,50 @@ fn policy_rules(policy: &Policy, rule: &Rule) -> Vec<Value> {
 /// Renders the full transaction for `ruleset`.
 #[must_use]
 pub fn render(ruleset: &Ruleset) -> Value {
+    let mut rendered = render_unscoped(ruleset);
+    scope(&mut rendered, &table_name(ruleset.interface));
+    rendered
+}
+
+/// Points every table, chain, set and rule of a transaction at `table`.
+fn scope(rendered: &mut Value, table: &str) {
+    let Some(commands) = rendered["nftables"].as_array_mut() else {
+        return;
+    };
+    for command in commands {
+        let Some(command) = command.as_object_mut() else {
+            continue;
+        };
+        for (verb, object) in command.iter_mut() {
+            if verb == "metainfo" {
+                continue;
+            }
+            let Some(object) = object.as_object_mut() else {
+                continue;
+            };
+            for (kind, inner) in object.iter_mut() {
+                if kind == "table" {
+                    inner["name"] = json!(table);
+                } else {
+                    inner["table"] = json!(table);
+                }
+            }
+        }
+    }
+}
+
+/// A transaction that removes `table` (if it exists) and nothing else.
+#[must_use]
+pub fn remove_table(table: &str) -> Value {
+    let table = json!({ "table": { "family": FAMILY, "name": table } });
+    json!({ "nftables": [
+        { "metainfo": { "json_schema_version": 1 } },
+        add(table.clone()),
+        { "delete": table },
+    ] })
+}
+
+fn render_unscoped(ruleset: &Ruleset) -> Value {
     let table = json!({ "table": { "family": FAMILY, "name": TABLE } });
     // `add` then `delete` removes the table whether or not it existed.
     let mut commands = vec![
@@ -341,6 +417,95 @@ pub fn render(ruleset: &Ruleset) -> Value {
     }
 
     json!({ "nftables": commands })
+}
+
+/// The shape of a table: its chains with their rule counts, its sets, and the interfaces its
+/// rules match. Compared between what was rendered and what the kernel lists, to notice a
+/// table that was removed or changed behind the gateway's back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub chains: std::collections::BTreeMap<String, usize>,
+    pub sets: std::collections::BTreeSet<String>,
+    pub interfaces: std::collections::BTreeSet<String>,
+}
+
+fn collect_interfaces(value: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(found) = map.get("match")
+                && let Some(key) = found["left"]["meta"]["key"].as_str()
+                && (key == "iifname" || key == "oifname")
+                && let Some(name) = found["right"].as_str()
+            {
+                out.insert(name.to_owned());
+            }
+            for inner in map.values() {
+                collect_interfaces(inner, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_interfaces(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The shape of `table` in a rendered transaction (`add` commands) or in the output of
+/// `nft -j list table` (bare objects).
+#[must_use]
+pub fn shape(json: &Value, table: &str) -> Shape {
+    let mut shape = Shape::default();
+    let Some(items) = json["nftables"].as_array() else {
+        return shape;
+    };
+    for item in items {
+        let item = item.get("add").unwrap_or(item);
+        if let Some(chain) = item.get("chain")
+            && chain["table"] == table
+            && let Some(name) = chain["name"].as_str()
+        {
+            shape.chains.entry(name.to_owned()).or_default();
+        }
+        if let Some(set) = item.get("set")
+            && set["table"] == table
+            && let Some(name) = set["name"].as_str()
+        {
+            shape.sets.insert(name.to_owned());
+        }
+        if let Some(rule) = item.get("rule")
+            && rule["table"] == table
+            && let Some(chain) = rule["chain"].as_str()
+        {
+            *shape.chains.entry(chain.to_owned()).or_default() += 1;
+            collect_interfaces(&rule["expr"], &mut shape.interfaces);
+        }
+    }
+    shape
+}
+
+/// Lists one table as JSON (`nft -j list table inet <table>`). `Ok(None)` when it does not
+/// exist (or nft could not list it).
+pub fn list_table(program: &str, table: &str) -> Result<Option<Value>, ApplyError> {
+    let output = Command::new(program)
+        .args(["-j", "list", "table", FAMILY, table])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    serde_json::from_slice(&output.stdout)
+        .map(Some)
+        .map_err(|err| ApplyError::Rejected(format!("unreadable nft listing: {err}")))
+}
+
+/// Whether the legacy shared table only filters `interface`, so this gateway may remove it.
+#[must_use]
+pub fn legacy_table_belongs_to(listing: &Value, interface: &str) -> bool {
+    let shape = shape(listing, LEGACY_TABLE);
+    !shape.interfaces.is_empty() && shape.interfaces.iter().all(|name| name == interface)
 }
 
 #[derive(Debug, thiserror::Error)]
