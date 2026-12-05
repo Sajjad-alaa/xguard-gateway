@@ -427,6 +427,258 @@ fn kernel_accepts_masquerade_only_and_removal() {
     }
 }
 
+// --- one table per interface (several gateways on one host) ---
+
+#[test]
+fn every_interface_gets_its_own_table() {
+    assert_eq!(nft::table_name("wg0"), "xguard_wg0");
+    assert_eq!(nft::table_name("xg_office"), "xguard_xg_office");
+    // Names that need sanitizing never collide with each other or with a clean name.
+    let dashed = nft::table_name("wg-0");
+    let dotted = nft::table_name("wg.0");
+    assert!(dashed.starts_with("xguard_wg_0_"));
+    assert_ne!(dashed, nft::table_name("wg_0"));
+    assert_ne!(dashed, dotted);
+    assert_ne!(nft::table_name("wg0"), nft::LEGACY_TABLE);
+
+    // Every object of a transaction is scoped to the interface's table, removal included.
+    let rendered = ruleset(None, true);
+    for command in commands(&rendered).iter().skip(1) {
+        let (_, object) = command.as_object().unwrap().iter().next().unwrap();
+        let (kind, inner) = object.as_object().unwrap().iter().next().unwrap();
+        let table = if kind == "table" {
+            &inner["name"]
+        } else {
+            &inner["table"]
+        };
+        assert_eq!(table, "xguard_wg0", "{command}");
+    }
+    let removal = nft::render(&Ruleset {
+        interface: "wg1",
+        filter_priority: 0,
+        policy: None,
+        masquerade: false,
+    });
+    assert_eq!(
+        commands(&removal)[2]["delete"]["table"]["name"],
+        "xguard_wg1"
+    );
+}
+
+fn masquerade_for(interface: &str) -> Value {
+    nft::render(&Ruleset {
+        interface,
+        filter_priority: 0,
+        policy: None,
+        masquerade: true,
+    })
+}
+
+fn deny_all() -> Policy {
+    Policy::try_from(FirewallPolicy {
+        default_action: FirewallAction::Drop.into(),
+        ..policy(
+            vec![allow(1, Some(1), None)],
+            vec![set(1, vec![one4([10, 0, 0, 2])])],
+        )
+    })
+    .unwrap()
+}
+
+/// Runs `script` (with `$1`, `$2`, ... the transaction files) in a new network namespace.
+fn in_netns(transactions: &[Value], script: &str) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = vec![
+        "--net".to_string(),
+        "sh".into(),
+        "-c".into(),
+        script.into(),
+        "sh".into(),
+    ];
+    for (i, transaction) in transactions.iter().enumerate() {
+        let path = dir.path().join(format!("t{i}.json"));
+        std::fs::write(&path, transaction.to_string()).unwrap();
+        args.push(path.display().to_string());
+    }
+    let output = Command::new("unshare").args(&args).output().ok()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("Operation not permitted") || stderr.contains("not found") {
+        eprintln!("skipping kernel check: {stderr}");
+        return None;
+    }
+    assert!(output.status.success(), "nft failed: {stderr}");
+    Some(String::from_utf8(output.stdout).unwrap())
+}
+
+/// Attack/regression: two gateways (two locations) on one host. The second one's apply and
+/// removal must leave the first one's firewall in force.
+#[test]
+fn kernel_keeps_another_gateways_table() {
+    let first = nft::render(&Ruleset {
+        interface: "wg0",
+        filter_priority: 0,
+        policy: Some(&deny_all()),
+        masquerade: false,
+    });
+    let second = masquerade_for("wg1");
+    let second_removed = nft::render(&Ruleset {
+        interface: "wg1",
+        filter_priority: 0,
+        policy: None,
+        masquerade: false,
+    });
+    let Some(listing) = in_netns(
+        &[first, second, second_removed],
+        "nft -j -f $1 && nft -j -f $2 && nft list tables && nft -j -f $3 && nft list ruleset",
+    ) else {
+        return;
+    };
+    assert!(listing.contains("table inet xguard_wg1"), "{listing}");
+    let after = listing.split("table inet xguard_wg1").last().unwrap();
+    assert!(after.contains("table inet xguard_wg0"), "{listing}");
+    assert!(after.contains("iifname \"wg0\" jump vpn"), "{listing}");
+    assert!(!after.contains("xguard_wg1"), "{listing}");
+}
+
+/// The periodic verification compares the rendered shape with what the kernel lists; both
+/// must agree for an intact table, or the gateway would re-apply on every tick.
+#[test]
+fn kernel_listing_has_the_rendered_shape() {
+    let parsed = deny_all();
+    let rendered = nft::render(&Ruleset {
+        interface: "wg0",
+        filter_priority: 0,
+        policy: Some(&parsed),
+        masquerade: true,
+    });
+    let Some(listing) = in_netns(
+        std::slice::from_ref(&rendered),
+        "nft -j -f $1 && nft -j list table inet xguard_wg0",
+    ) else {
+        return;
+    };
+    let listing: Value = serde_json::from_str(&listing).unwrap();
+    let expected = nft::shape(&rendered, "xguard_wg0");
+    assert!(expected.chains.contains_key("vpn"));
+    assert_eq!(expected.interfaces.iter().collect::<Vec<_>>(), ["wg0"]);
+    assert_eq!(nft::shape(&listing, "xguard_wg0"), expected);
+}
+
+fn listing_of(rendered: &Value, table: &str) -> Value {
+    // What `nft -j list table` prints: bare objects scoped to `table`.
+    let mut items: Vec<Value> = commands(rendered)
+        .iter()
+        .filter_map(|c| c.get("add").cloned())
+        .collect();
+    for item in &mut items {
+        let object = item.as_object_mut().unwrap();
+        for (kind, inner) in object.iter_mut() {
+            if kind == "table" {
+                inner["name"] = serde_json::json!(table);
+            } else {
+                inner["table"] = serde_json::json!(table);
+            }
+        }
+    }
+    serde_json::json!({ "nftables": items })
+}
+
+#[test]
+fn legacy_shared_table_is_removed_only_when_it_is_ours() {
+    let ours = listing_of(&masquerade_for("wg0"), nft::LEGACY_TABLE);
+    assert!(nft::legacy_table_belongs_to(&ours, "wg0"));
+    assert!(!nft::legacy_table_belongs_to(&ours, "wg1"));
+    // A shared table filtering two gateways' interfaces belongs to neither alone.
+    let mut shared = ours.clone();
+    let other = listing_of(&masquerade_for("wg1"), nft::LEGACY_TABLE);
+    shared["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .extend(other["nftables"].as_array().unwrap().iter().cloned());
+    assert!(!nft::legacy_table_belongs_to(&shared, "wg0"));
+    assert!(!nft::legacy_table_belongs_to(&shared, "wg1"));
+    // An empty or foreign listing is never removed.
+    assert!(!nft::legacy_table_belongs_to(
+        &serde_json::json!({"nftables": []}),
+        "wg0"
+    ));
+}
+
+/// A fake `nft`: `list` prints `listing` (or fails when it is absent); everything else is
+/// accepted and appended to `log`.
+fn fake_nft(dir: &std::path::Path, listing: Option<&Value>) -> String {
+    let script = dir.join("nft");
+    let listing_file = dir.join("listing.json");
+    if let Some(listing) = listing {
+        std::fs::write(&listing_file, listing.to_string()).unwrap();
+    }
+    let list_branch = if listing.is_some() {
+        format!("cat {}", listing_file.display())
+    } else {
+        "echo 'Error: No such file or directory' >&2; exit 1".into()
+    };
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$2\" = list ]; then {list_branch}; exit 0; fi\ncat >> {}\necho >> {}\n",
+            dir.join("log").display(),
+            dir.join("log").display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.display().to_string()
+}
+
+/// Attack/regression: another process (or an older gateway sharing the host) removes or
+/// rewrites this gateway's table; the gateway notices and applies it again.
+#[test]
+fn verification_reapplies_a_removed_or_changed_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut firewall = super::Firewall::new(true, None).with_nft(fake_nft(dir.path(), None));
+    firewall.configure("wg0", None).unwrap();
+    assert!(!firewall.failed());
+    // The table is gone: re-applied.
+    assert!(firewall.verify());
+    let applied = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert!(applied.contains("xguard_wg0"), "{applied}");
+
+    // Intact: nothing to do.
+    let intact = listing_of(&masquerade_for("wg0"), "xguard_wg0");
+    let mut firewall =
+        super::Firewall::new(true, None).with_nft(fake_nft(dir.path(), Some(&intact)));
+    firewall.configure("wg0", None).unwrap();
+    assert!(!firewall.verify());
+
+    // Rewritten to filter another interface: re-applied.
+    let rewritten = listing_of(&masquerade_for("wg9"), "xguard_wg0");
+    let mut firewall =
+        super::Firewall::new(true, None).with_nft(fake_nft(dir.path(), Some(&rewritten)));
+    firewall.configure("wg0", None).unwrap();
+    assert!(firewall.verify());
+}
+
+/// Attack: a deny policy arrives with an interface name the firewall refuses. The policy
+/// must still count as requested-but-not-enforced, so the gateway withholds peers.
+#[test]
+fn refused_interface_name_fails_closed() {
+    let mut firewall = super::Firewall::new(false, None);
+    let deny = FirewallPolicy {
+        default_action: FirewallAction::Drop.into(),
+        ..policy(
+            vec![allow(1, Some(1), None)],
+            vec![set(1, vec![one4([10, 0, 0, 2])])],
+        )
+    };
+    assert!(firewall.configure("bad/name", Some(deny)).is_err());
+    assert!(firewall.deny_policy_not_enforced());
+    assert_eq!(
+        firewall.status(false).requested_revision.as_deref(),
+        Some(policy(vec![], vec![]).revision.as_str())
+    );
+}
+
 // --- conntrack: which sources must be re-evaluated after a change ---
 
 mod conntrack_changes {

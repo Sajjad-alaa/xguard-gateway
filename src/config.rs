@@ -253,11 +253,19 @@ pub struct Config {
     pub adoption_timeout: u64,
 
     /// Secret Core must present (header `x-xguard-adoption-token`) to adopt this gateway. Set
-    /// the same value in Core's gateway wizard or `XGUARD_ADOPT_GATEWAY_TOKEN`. Without it, any
-    /// host that reaches the setup port first can adopt the gateway.
+    /// the same value in Core's gateway wizard or `XGUARD_ADOPT_GATEWAY_TOKEN`. When unset, the
+    /// gateway generates one at first start, stores it (mode 0600) in the certificate directory
+    /// and prints it to its local log. Prefer the environment variable or the configuration
+    /// file: a command-line value is visible to every local user.
     #[arg(long, env = "XGUARD_GATEWAY_ADOPTION_TOKEN", hide_env_values = true)]
     #[serde(default)]
     pub adoption_token: Option<AdoptionToken>,
+
+    /// Address the adoption (setup) server listens on, before the gateway has certificates.
+    /// Default: all addresses.
+    #[arg(long, env = "XGUARD_GATEWAY_SETUP_BIND_ADDRESS")]
+    #[serde(default)]
+    pub setup_bind_address: Option<IpAddr>,
 
     /// On quit, clean the network interface and VPN configurations.
     #[arg(long, env = "XGUARD_CLEAN_ON_QUIT")]
@@ -284,6 +292,16 @@ impl Config {
     #[must_use]
     pub fn adoption_timeout(&self) -> Duration {
         Duration::from_secs(self.adoption_timeout * 60)
+    }
+
+    /// Where the adoption (setup) server listens.
+    #[must_use]
+    pub(crate) fn setup_socket(&self) -> SocketAddr {
+        SocketAddr::new(
+            self.setup_bind_address
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            self.grpc_port,
+        )
     }
 
     /// Return [`SocketAddr`] for gRPC to listen on.
@@ -322,6 +340,7 @@ impl Default for Config {
             cert_dir: PathBuf::from("/etc/xguard/certs"),
             adoption_timeout: 5,
             adoption_token: None,
+            setup_bind_address: None,
             clean_on_quit: false,
         }
     }
@@ -358,6 +377,10 @@ fn validate_ifname(ifname: &str) -> Result<(), GatewayError> {
             ifname.len()
         )));
     }
+    // Refuse at startup what the firewall would refuse later, so a location's firewall can
+    // never fail on the interface name after the gateway is running.
+    crate::firewall::check_interface(ifname)
+        .map_err(|err| GatewayError::InvalidConfigFile(err.to_string()))?;
     Ok(())
 }
 
@@ -376,6 +399,10 @@ fn test_validate_ifname() {
     assert!(validate_ifname("wg-15-chars-ok_").is_ok());
     assert!(validate_ifname("wg-16-chars-bad_").is_err());
     assert!(validate_ifname("wgMFA-looong-naame").is_err());
+    // Names the firewall would refuse are refused at startup.
+    for bad in ["", "wg/0", "wg 0", "wg\"0", ".."] {
+        assert!(validate_ifname(bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

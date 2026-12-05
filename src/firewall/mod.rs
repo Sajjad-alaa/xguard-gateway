@@ -39,7 +39,7 @@ struct Installed {
 
 /// Checks a name before it goes into a ruleset: the kernel limit, and nothing that is not part
 /// of a real interface name.
-fn check_interface(name: &str) -> Result<(), FirewallError> {
+pub fn check_interface(name: &str) -> Result<(), FirewallError> {
     let valid = !name.is_empty()
         && name.len() <= MAX_INTERFACE_NAME
         && name != "."
@@ -77,6 +77,8 @@ pub struct Firewall {
     /// opposed to a policy that will never be valid.
     retry_pending: bool,
     synced: bool,
+    /// The shared table of older gateways was checked (and removed if it was ours).
+    legacy_checked: bool,
     /// Peer source networks, for flushing their conntrack entries after a change.
     sources: Vec<Source>,
     conntrack: Box<dyn Flusher>,
@@ -102,6 +104,7 @@ impl Firewall {
             last_error: None,
             retry_pending: false,
             synced: false,
+            legacy_checked: false,
             sources: Vec::new(),
             conntrack: if cfg!(test) {
                 Box::new(conntrack::Recorder::default())
@@ -154,6 +157,9 @@ impl Firewall {
         interface: &str,
         policy: Option<FirewallPolicy>,
     ) -> Result<(), FirewallError> {
+        // Record what Core asked for first: if the interface name is refused, a deny policy
+        // must still count as not enforced, so the gateway fails closed.
+        self.note_requested(policy.as_ref());
         let result = check_interface(interface).and_then(|()| {
             self.interface = Some(interface.to_string());
             self.set_policy_inner(policy)
@@ -183,16 +189,82 @@ impl Firewall {
         true
     }
 
-    fn set_policy_inner(&mut self, policy: Option<FirewallPolicy>) -> Result<(), FirewallError> {
-        self.requested_revision = policy.as_ref().map(|p| p.revision.clone());
-        self.requested_default_deny = policy.as_ref().is_some_and(|p| {
+    fn note_requested(&mut self, policy: Option<&FirewallPolicy>) {
+        self.requested_revision = policy.map(|p| p.revision.clone());
+        self.requested_default_deny = policy.is_some_and(|p| {
             matches!(
                 FirewallAction::try_from(p.default_action),
                 Ok(FirewallAction::Drop | FirewallAction::Reject)
             )
         });
+    }
+
+    fn set_policy_inner(&mut self, policy: Option<FirewallPolicy>) -> Result<(), FirewallError> {
+        self.note_requested(policy.as_ref());
         self.policy = policy.map(Policy::try_from).transpose()?;
         self.sync()
+    }
+
+    /// Checks that the installed table still has the shape that was applied (nothing removed
+    /// or replaced it, for example another process or an older gateway sharing the host) and
+    /// applies it again if not. Called periodically. Returns `true` when it re-applied.
+    pub fn verify(&mut self) -> bool {
+        if !self.managed || self.retry_pending || !cfg!(target_os = "linux") {
+            return false;
+        }
+        let Some(installed) = self.installed.clone() else {
+            return false;
+        };
+        let table = nft::table_name(&installed.interface);
+        let expected = nft::shape(&nft::render(&self.ruleset(&installed.interface)), &table);
+        let actual = match nft::list_table(&self.nft, &table) {
+            Ok(Some(listing)) => nft::shape(&listing, &table),
+            Ok(None) => nft::Shape::default(),
+            Err(err) => {
+                debug!("Could not list the firewall table {table}: {err}");
+                return false;
+            }
+        };
+        if actual == expected {
+            return false;
+        }
+        warn!(
+            "The firewall table {table} does not match what was applied (missing or changed); \
+             applying it again"
+        );
+        self.synced = false;
+        let result = self.sync();
+        if let Err(err) = self.record(result) {
+            error!("Failed to re-apply the firewall table {table}: {err}");
+        }
+        true
+    }
+
+    /// Removes the table older gateways shared (`inet xguard`) when it filters only this
+    /// gateway's interface; a table that also serves another interface belongs to another
+    /// gateway process on this host and is left alone.
+    fn migrate_legacy_table(&mut self, interface: &str) {
+        if self.legacy_checked {
+            return;
+        }
+        self.legacy_checked = true;
+        match nft::list_table(&self.nft, nft::LEGACY_TABLE) {
+            Ok(Some(listing)) if nft::legacy_table_belongs_to(&listing, interface) => {
+                match self.apply(&nft::remove_table(nft::LEGACY_TABLE)) {
+                    Ok(()) => info!(
+                        "Removed the shared firewall table of an older gateway for {interface}"
+                    ),
+                    Err(err) => warn!("Failed to remove the old shared firewall table: {err}"),
+                }
+            }
+            Ok(Some(_)) => warn!(
+                "The old shared firewall table inet {} also filters other interfaces; leaving \
+                 it to the gateway that owns it",
+                nft::LEGACY_TABLE
+            ),
+            Ok(None) => {}
+            Err(err) => debug!("Could not look for the old shared firewall table: {err}"),
+        }
     }
 
     fn record(&mut self, result: Result<(), FirewallError>) -> Result<(), FirewallError> {
@@ -284,11 +356,13 @@ impl Firewall {
         self.synced = true;
 
         if wanted.is_none() && self.installed.is_none() {
-            // Nothing to install. A table left by an earlier run is cleared once, best effort, so
-            // gateways that never use the firewall don't need nft at all.
+            // Nothing to install. This interface's table left by an earlier run is cleared once,
+            // best effort, so gateways that never use the firewall don't need nft at all. Tables
+            // of other interfaces (other gateways on this host) are never touched.
             if first
                 && cfg!(target_os = "linux")
-                && let Err(err) = self.apply(&nft::render(&Self::empty_ruleset()))
+                && let Some(interface) = self.interface.clone()
+                && let Err(err) = self.apply(&nft::render(&Self::empty_ruleset(&interface)))
             {
                 debug!("Could not clear a leftover firewall table: {err}");
             }
@@ -307,11 +381,33 @@ impl Firewall {
             return Err(FirewallError::Unsupported);
         }
 
-        let transaction = match &wanted {
-            Some(w) => nft::render(&self.ruleset(&w.interface)),
-            None => nft::render(&Self::empty_ruleset()),
+        let transaction = match (&wanted, &self.installed) {
+            (Some(w), _) => nft::render(&self.ruleset(&w.interface)),
+            (None, Some(installed)) => nft::render(&Self::empty_ruleset(&installed.interface)),
+            (None, None) => unreachable!("handled above"),
         };
+        // The interface changed: remove the old interface's table too.
+        let previous = self
+            .installed
+            .as_ref()
+            .filter(|installed| {
+                wanted
+                    .as_ref()
+                    .is_some_and(|w| w.interface != installed.interface)
+            })
+            .map(|installed| installed.interface.clone());
         self.apply(&transaction)?;
+        if let Some(previous) = previous
+            && let Err(err) = self.apply(&nft::render(&Self::empty_ruleset(&previous)))
+        {
+            warn!(
+                "Failed to remove the firewall table of the previous interface {previous}: {err}"
+            );
+        }
+        if let Some(w) = &wanted {
+            let interface = w.interface.clone();
+            self.migrate_legacy_table(&interface);
+        }
         match &wanted {
             Some(w) => info!(
                 "Applied firewall for {} (revision {}, {} rules, masquerade {})",
@@ -354,9 +450,9 @@ impl Firewall {
         }
     }
 
-    fn empty_ruleset() -> Ruleset<'static> {
+    fn empty_ruleset(interface: &str) -> Ruleset<'_> {
         Ruleset {
-            interface: "",
+            interface,
             filter_priority: 0,
             policy: None,
             masquerade: false,

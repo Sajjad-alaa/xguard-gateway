@@ -393,9 +393,10 @@ impl Gateway {
         self.report_firewall(always_report);
     }
 
-    /// Retries a firewall that failed to apply. Called periodically.
+    /// Retries a firewall that failed to apply, and re-applies one that was removed or changed
+    /// behind the gateway's back. Called periodically.
     pub(crate) fn retry_firewall(&mut self) {
-        if self.firewall.retry() {
+        if self.firewall.retry() || self.firewall.verify() {
             self.after_firewall_change(false);
         }
     }

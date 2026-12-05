@@ -22,6 +22,10 @@ pub fn init_tracing(own_version: &Version, level: &str, logs_tx: Option<Sender<L
     info!("Tracing initialized");
 }
 
+/// Target for log lines that stay on this host: written to the local log, never forwarded to
+/// Core with the setup logs (for example the generated adoption token).
+pub(crate) const LOCAL_LOG_TARGET: &str = "xguard_gateway::local";
+
 /// A tracing layer that sends log entries to a gRPC logs channel.
 pub struct LogSenderLayer {
     logs_tx: Sender<LogEntry>,
@@ -39,7 +43,7 @@ where
     S: Subscriber,
 {
     fn on_event(&self, event: &Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-        if self.logs_tx.is_closed() {
+        if self.logs_tx.is_closed() || event.metadata().target() == LOCAL_LOG_TARGET {
             return;
         }
 
@@ -73,5 +77,27 @@ impl tracing::field::Visit for LogVisitor {
         } else {
             self.fields.insert(field.name().to_string(), value_str);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::*;
+
+    /// The generated adoption token is printed to the local log only: setup logs are streamed
+    /// to whoever opened the setup session, so it must never be in them.
+    #[test]
+    fn local_lines_are_not_forwarded_to_core() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let subscriber = tracing_subscriber::registry().with(LogSenderLayer::new(tx));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: LOCAL_LOG_TARGET, "Gateway adoption token: secret-value");
+            tracing::info!("forwarded line");
+        });
+        let entry = rx.try_recv().unwrap();
+        assert!(entry.message.contains("forwarded line"));
+        assert!(rx.try_recv().is_err());
     }
 }
