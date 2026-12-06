@@ -57,10 +57,39 @@ For details refer to the [architecture documentation](https://docs.xguard.local/
 The fastest way to evaluate XGuard is with the [one-line installer](https://docs.xguard.local/getting-started/one-line-install):
 
 ```bash
-bash <(curl -sSL https://raw.githubusercontent.com/Sajjad-alaa/xguard-deployment/main/docker-compose2.0/setup.sh)
+bash <(curl -sSL https://raw.githubusercontent.com/Sajjad-alaa/xguard-deployment/HEAD/docker-compose2.0/setup.sh)
 ```
 
+It runs Core, Edge, Gateway and PostgreSQL with docker compose (see
+[xguard-deployment](https://github.com/Sajjad-alaa/xguard-deployment) for the compose file, its
+`.env.example` and the Helm charts).
+
 ⚠️ Warning! This installation method is intended for testing, demonstrations, and evaluation purposes only. It is not recommended for production deployments. See the [deployment documentation](https://docs.xguard.local/deployment-strategies/overview) for production deployment guidance, architecture recommendations, and high-availability configurations.
+
+## Container image
+
+`ghcr.io/sajjad-alaa/xguard-gateway` for linux/amd64 and linux/arm64, built by
+`.github/workflows/container-image.yml` from `v*` tags (tags `X.Y.Z`, `X.Y`, `X` and `latest`;
+pre-releases only `X.Y.Z-…`). To build it yourself from a checkout with submodules:
+
+```bash
+git submodule update --init
+docker build -t xguard-gateway:local .
+```
+
+The gateway runs as root inside the container and needs only the `NET_ADMIN` capability (not
+`--privileged`), IP forwarding in its network namespace and the host's WireGuard kernel module:
+
+The host must also have the nftables modules the gateway uses loaded, since a container cannot
+load kernel modules: `modprobe -a nft_masq nft_nat nft_ct nft_reject_inet` (persist them in
+`/etc/modules-load.d/`).
+
+```bash
+docker run -d --name xguard-gateway --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
+  -e XGUARD_GATEWAY_ADOPTION_TOKEN="$(openssl rand -hex 32)" \
+  -v xguard-gateway-certs:/etc/xguard/certs -p 50066:50066 -p 51820:51820/udp \
+  ghcr.io/sajjad-alaa/xguard-gateway:2
+```
 
 ## Documentation
 
