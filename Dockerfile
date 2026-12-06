@@ -12,6 +12,10 @@
 #     `net.ipv6.conf.all.forwarding=1` for IPv6 locations),
 #   - the host kernel's WireGuard module (Linux 5.6+), or XGUARD_USERSPACE=true plus
 #     /dev/net/tun for userspace WireGuard.
+#   - the nftables modules it uses loaded on the host (a container cannot load them):
+#     modprobe -a nft_masq nft_nat nft_ct nft_reject_inet   (persist in /etc/modules-load.d/).
+#     Without nft_masq, masquerading fails with "Could not process rule: No such file or
+#     directory".
 # Persist /etc/xguard/certs (adoption token, gRPC certificates).
 
 # Keep the builder on the same Debian release as the runtime image (glibc).

@@ -80,6 +80,10 @@ docker build -t xguard-gateway:local .
 The gateway runs as root inside the container and needs only the `NET_ADMIN` capability (not
 `--privileged`), IP forwarding in its network namespace and the host's WireGuard kernel module:
 
+The host must also have the nftables modules the gateway uses loaded, since a container cannot
+load kernel modules: `modprobe -a nft_masq nft_nat nft_ct nft_reject_inet` (persist them in
+`/etc/modules-load.d/`).
+
 ```bash
 docker run -d --name xguard-gateway --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
   -e XGUARD_GATEWAY_ADOPTION_TOKEN="$(openssl rand -hex 32)" \
